@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mempalace-atrium"
+version = "0.1.0"
+description = "Production-shaped PostgreSQL + Qdrant MemPalace service foundation"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+mempalace-atrium-backup = "mempalace_atrium.backup:_main"
+mempalace-atrium-serve = "mempalace_atrium.service:main"
+mempalace-atrium-migrate = "mempalace_atrium.migration:_main"
+mempalace-atrium-worker = "mempalace_atrium.worker_service:main"
+mempalace-atrium-rebuild-qdrant = "mempalace_atrium.rebuild:main"
+mempalace-atrium-mine = "mempalace_atrium.miner_cli:main"
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2,<4"]
+qdrant = ["qdrant-client>=1.9,<2"]
+dev = ["pytest>=8,<9"]
+embedding = ["mempalace>=3.9,<4"]
+
+[tool.setuptools.packages.find]
+include = ["mempalace_atrium*"]
+
+[tool.setuptools.package-data]
+"mempalace_atrium" = ["migrations/*.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

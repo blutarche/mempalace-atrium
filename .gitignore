@@ -1,0 +1,26 @@
+.venv/
+.pytest_cache/
+__pycache__/
+*.egg-info/
+.local/
+.runtime/
+.tools/
+.qdrant-initialized
+
+# Local credentials and generated state
+.env
+.env.*
+!.env.example
+.mempalace/
+*.dump
+*.snapshot
+*.sqlite3
+
+# Private installation artifacts: do not publish these from a personal setup
+/WORKER_REPORT.md
+/compose.staging.yaml
+/deploy/
+/docs/operations/
+/docs/plans/
+/tests/test_deploy_scripts.py
+/tests/test_core_qdrant_snapshot.py

@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="704" viewBox="0 0 1200 704" role="img" aria-labelledby="atrium-architecture-title atrium-architecture-desc">
+  <title id="atrium-architecture-title">MemPalace Atrium architecture</title>
+  <desc id="atrium-architecture-desc">Local callers use a loopback-only authenticated adapter. PostgreSQL commits canonical memory state and an outbox entry; a worker projects it asynchronously into rebuildable Qdrant. Public-network ingress stops before the local service boundary.</desc>
+  <defs>
+    <marker id="atrium-arrow-neutral" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M 0 0 L 8 4 L 0 8 z" fill="#8C8C94"/></marker>
+    <marker id="atrium-arrow-violet" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M 0 0 L 8 4 L 0 8 z" fill="#7C70F5"/></marker>
+    <marker id="atrium-arrow-rose" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M 0 0 L 8 4 L 0 8 z" fill="#F0A8D0"/></marker>
+    <style>
+      .title { font: 600 24px "Space Grotesk", Inter, -apple-system, BlinkMacSystemFont, sans-serif; letter-spacing: -0.4px; }
+      .body { font: 400 16px Inter, -apple-system, BlinkMacSystemFont, sans-serif; }
+      .node-title { font: 600 16px Inter, -apple-system, BlinkMacSystemFont, sans-serif; }
+      .node-sub { font: 400 12px Inter, -apple-system, BlinkMacSystemFont, sans-serif; }
+      .mono { font: 500 12px "JetBrains Mono", ui-monospace, SFMono-Regular, monospace; letter-spacing: 1.5px; }
+    </style>
+  </defs>
+  <rect width="1200" height="704" fill="#0A0A0C"/>
+
+  <text x="48" y="40" class="mono" fill="#8C8C94">SYSTEM MAP  /  EXPERIMENTAL</text>
+  <text x="48" y="80" class="title" fill="#F2EFEA">MemPalace Atrium</text>
+  <text x="48" y="112" class="body" fill="#C8C5BD">Durable writes first. Rebuildable semantic retrieval second.</text>
+  <rect x="928" y="24" width="224" height="32" rx="4" fill="#121216" stroke="#34343F"/>
+  <text x="1040" y="44" class="mono" fill="#C8C5BD" text-anchor="middle">EXPERIMENTAL · LOCAL ONLY</text>
+
+  <!-- A public-network route stops before the loopback-only boundary. -->
+  <rect x="928" y="80" width="224" height="40" rx="4" fill="#121216" stroke="#34343F"/>
+  <text x="1040" y="104" class="mono" fill="#C8C5BD" text-anchor="middle">PUBLIC NETWORK</text>
+  <path d="M 1040 120 V 132" fill="none" stroke="#E26F5C" stroke-width="1.4" stroke-dasharray="4 4"/>
+  <circle cx="1040" cy="140" r="8" fill="#0A0A0C" stroke="#E26F5C" stroke-width="1.4"/>
+  <path d="M 1036 136 L 1044 144 M 1044 136 L 1036 144" fill="none" stroke="#E26F5C" stroke-width="1.4"/>
+  <text x="1012" y="144" class="mono" fill="#E26F5C" text-anchor="end">BLOCKED</text>
+
+  <!-- Trust zones -->
+  <rect x="308" y="152" width="844" height="344" rx="6" fill="none" stroke="#34343F" stroke-width="1" stroke-dasharray="6 5"/>
+  <rect x="324" y="156" width="360" height="20" fill="#0A0A0C"/>
+  <text x="332" y="172" class="mono" fill="#8C8C94">LOCAL SANDBOX · LOOPBACK-ONLY SERVICE</text>
+  <rect x="332" y="200" width="384" height="272" rx="4" fill="#0A0A0C" stroke="#24242C"/>
+  <rect x="736" y="200" width="400" height="272" rx="4" fill="#0A0A0C" stroke="#24242C"/>
+  <text x="348" y="224" class="mono" fill="#5A5A63">SERVICE</text>
+  <text x="752" y="224" class="mono" fill="#5A5A63">DATA OWNERSHIP</text>
+
+  <!-- Connectors first: permitted local request, canonical commit, then async projection. -->
+  <path d="M 256 308 H 348" fill="none" stroke="#8C8C94" stroke-width="1.5" marker-end="url(#atrium-arrow-neutral)"/>
+  <path d="M 656 308 H 756" fill="none" stroke="#7C70F5" stroke-width="1.8" marker-end="url(#atrium-arrow-violet)"/>
+  <path d="M 860 360 V 372 Q 860 380 852 380 H 560 Q 552 380 552 388 V 396" fill="none" stroke="#8C8C94" stroke-width="1.3" marker-end="url(#atrium-arrow-neutral)"/>
+  <path d="M 676 436 H 956" fill="none" stroke="#F0A8D0" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#atrium-arrow-rose)"/>
+
+  <!-- Opaque arrow-label masks leave a clear gap to each connector. -->
+  <rect x="260" y="276" width="88" height="16" rx="2" fill="#0A0A0C"/>
+  <text x="304" y="288" class="mono" fill="#8C8C94" text-anchor="middle">LOCAL AUTH</text>
+  <rect x="660" y="276" width="96" height="16" rx="2" fill="#0A0A0C"/>
+  <text x="708" y="288" class="mono" fill="#7C70F5" text-anchor="middle">SYNC COMMIT</text>
+  <rect x="664" y="352" width="112" height="16" rx="2" fill="#0A0A0C"/>
+  <text x="720" y="364" class="mono" fill="#8C8C94" text-anchor="middle">OUTBOX CLAIM</text>
+  <rect x="776" y="404" width="104" height="16" rx="2" fill="#0A0A0C"/>
+  <text x="828" y="416" class="mono" fill="#F0A8D0" text-anchor="middle">ASYNC INDEX</text>
+
+  <!-- Local callers -->
+  <rect x="48" y="260" width="208" height="96" rx="4" fill="#121216" stroke="#34343F" stroke-width="1"/>
+  <text x="152" y="284" class="mono" fill="#8C8C94" text-anchor="middle">LOCAL INPUT</text>
+  <text x="152" y="312" class="node-title" fill="#F2EFEA" text-anchor="middle">Local caller</text>
+  <text x="152" y="336" class="node-sub" fill="#C8C5BD" text-anchor="middle">HTTP / MCP · opt-in producer</text>
+
+  <!-- Service adapter and API -->
+  <rect x="352" y="256" width="304" height="104" rx="4" fill="#121216" stroke="#34343F" stroke-width="1"/>
+  <text x="504" y="284" class="node-title" fill="#F2EFEA" text-anchor="middle">HTTP / MCP adapter</text>
+  <text x="504" y="308" class="node-sub" fill="#C8C5BD" text-anchor="middle">127.0.0.1 · bearer token</text>
+  <text x="504" y="332" class="node-sub" fill="#8C8C94" text-anchor="middle">validated, bounded requests</text>
+
+  <!-- Canonical store -->
+  <rect x="760" y="256" width="200" height="104" rx="4" fill="#121216" stroke="#7C70F5" stroke-width="1.5"/>
+  <text x="860" y="284" class="node-title" fill="#F2EFEA" text-anchor="middle">PostgreSQL</text>
+  <text x="860" y="308" class="node-sub" fill="#C8C5BD" text-anchor="middle">canonical records · receipts</text>
+  <text x="860" y="332" class="node-sub" fill="#8C8C94" text-anchor="middle">revisions · heads · outbox</text>
+
+  <!-- Async projection worker -->
+  <rect x="428" y="400" width="248" height="72" rx="4" fill="#121216" stroke="#34343F" stroke-width="1"/>
+  <text x="552" y="428" class="node-title" fill="#F2EFEA" text-anchor="middle">Projection worker</text>
+  <text x="552" y="452" class="node-sub" fill="#8C8C94" text-anchor="middle">leases · fencing · retries</text>
+
+  <!-- Rebuildable index -->
+  <rect x="960" y="400" width="160" height="72" rx="4" fill="#121216" stroke="#F0A8D0" stroke-width="1.5"/>
+  <text x="1040" y="428" class="node-title" fill="#F2EFEA" text-anchor="middle">Qdrant</text>
+  <text x="1040" y="452" class="node-sub" fill="#C8C5BD" text-anchor="middle">derived · rebuildable</text>
+
+  <!-- Read behavior -->
+  <text x="48" y="540" class="mono" fill="#7C70F5">READ PATH</text>
+  <text x="48" y="568" class="body" fill="#C8C5BD">Search checks Qdrant candidates against canonical PostgreSQL state. If the projection is stale or unavailable,</text>
+  <text x="48" y="592" class="body" fill="#C8C5BD">bounded PostgreSQL lexical retrieval is used and freshness / degradation is reported.</text>
+
+  <!-- Legend -->
+  <line x1="48" y1="624" x2="1152" y2="624" stroke="#24242C" stroke-width="1"/>
+  <line x1="48" y1="652" x2="80" y2="652" stroke="#8C8C94" stroke-width="1.5" marker-end="url(#atrium-arrow-neutral)"/>
+  <text x="92" y="656" class="mono" fill="#8C8C94">LOCAL AUTH</text>
+  <line x1="348" y1="652" x2="380" y2="652" stroke="#7C70F5" stroke-width="1.8"/>
+  <text x="392" y="656" class="mono" fill="#8C8C94">CANONICAL COMMIT</text>
+  <line x1="664" y1="652" x2="696" y2="652" stroke="#F0A8D0" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#atrium-arrow-rose)"/>
+  <text x="708" y="656" class="mono" fill="#8C8C94">DERIVED PROJECTION</text>
+  <line x1="936" y1="652" x2="968" y2="652" stroke="#E26F5C" stroke-width="1.4" stroke-dasharray="4 4"/>
+  <line x1="972" y1="644" x2="972" y2="660" stroke="#E26F5C" stroke-width="2"/>
+  <text x="988" y="656" class="mono" fill="#8C8C94">BLOCKED INGRESS</text>
+  <text x="1152" y="684" class="mono" fill="#5A5A63" text-anchor="end">NOT A PRODUCTION DEPLOYMENT BLUEPRINT</text>
+</svg>
