@@ -1,10 +1,47 @@
 from __future__ import annotations
 
+import contextlib
+import io
+import signal
 import unittest
 from unittest.mock import MagicMock, patch
 
 from mempalace_atrium.models import WorkerRun
-from mempalace_atrium.worker_service import run_worker
+from mempalace_atrium.worker_service import _sleep_unless_stopped, main, run_worker
+
+
+def _run_one_batch_then_stop(run_result, **overrides):
+    """Run one non-once loop iteration; the patched sleep raises SIGTERM to end it."""
+    kwargs = {
+        "qdrant_url": "http://127.0.0.1:6339",
+        "qdrant_api_key": "test-token",
+        "alias": "mempalace-atrium-stage--serving",
+        "embedding_model": "deterministic",
+        "embedding_device": "cpu",
+        "worker_id": "test-worker",
+        "interval_seconds": 5.0,
+        "batch_limit": 32,
+        "deadline_seconds": 12.5,
+    }
+    kwargs.update(overrides)
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        with (
+            patch("mempalace_atrium.worker_service.PostgresStore"),
+            patch(
+                "mempalace_atrium.worker_service.run_isolated_with_deadline",
+                return_value=run_result,
+            ),
+            patch(
+                "mempalace_atrium.worker_service._sleep_unless_stopped",
+                side_effect=lambda *_: signal.raise_signal(signal.SIGTERM),
+            ) as sleep,
+        ):
+            run_worker("postgresql://test", **kwargs)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return sleep
 
 
 class WorkerServiceTests(unittest.TestCase):
@@ -55,6 +92,75 @@ class WorkerServiceTests(unittest.TestCase):
             batch_limit=32,
             deadline_seconds=12.5,
         )
+
+    def test_idle_batch_sleeps_the_idle_interval(self) -> None:
+        sleep = _run_one_batch_then_stop(
+            WorkerRun(claimed=0, indexed=0, failed=0, quarantined=0),
+            idle_interval_seconds=600.0,
+        )
+
+        sleep.assert_called_once()
+        self.assertEqual(sleep.call_args.args[0], 600.0)
+
+    def test_busy_batch_sleeps_the_normal_interval(self) -> None:
+        sleep = _run_one_batch_then_stop(
+            WorkerRun(claimed=3, indexed=3, failed=0, quarantined=0),
+            idle_interval_seconds=600.0,
+        )
+
+        self.assertEqual(sleep.call_args.args[0], 5.0)
+
+    def test_result_without_claimed_counts_as_busy(self) -> None:
+        sleep = _run_one_batch_then_stop(object(), idle_interval_seconds=600.0)
+
+        self.assertEqual(sleep.call_args.args[0], 5.0)
+
+    def test_idle_batch_without_idle_interval_sleeps_the_normal_interval(self) -> None:
+        sleep = _run_one_batch_then_stop(
+            WorkerRun(claimed=0, indexed=0, failed=0, quarantined=0),
+        )
+
+        self.assertEqual(sleep.call_args.args[0], 5.0)
+
+    def test_sleep_runs_in_one_second_slices(self) -> None:
+        sleeps: list[float] = []
+        with patch("mempalace_atrium.worker_service.time.sleep", side_effect=sleeps.append):
+            _sleep_unless_stopped(2.5, lambda: False)
+
+        self.assertEqual(sleeps, [1.0, 1.0, 0.5])
+
+    def test_sleep_ends_within_one_slice_of_a_stop_request(self) -> None:
+        sleeps: list[float] = []
+        with patch("mempalace_atrium.worker_service.time.sleep", side_effect=sleeps.append):
+            _sleep_unless_stopped(600.0, lambda: len(sleeps) >= 2)
+
+        self.assertEqual(sleeps, [1.0, 1.0])
+
+    def test_idle_interval_validation_rejects_bad_values(self) -> None:
+        for flags in (
+            ["--idle-interval-seconds", "0"],
+            ["--idle-interval-seconds", "-1"],
+            ["--idle-interval-seconds", "2", "--interval-seconds", "5"],
+        ):
+            with self.subTest(flags=flags):
+                with (
+                    patch("mempalace_atrium.worker_service.run_worker") as run,
+                    contextlib.redirect_stderr(io.StringIO()),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    main(
+                        [
+                            "--dsn",
+                            "postgresql://test",
+                            "--qdrant-url",
+                            "http://127.0.0.1:6339",
+                            "--qdrant-api-key-file",
+                            "/nonexistent",
+                            *flags,
+                        ]
+                    )
+                self.assertEqual(raised.exception.code, 2)
+                run.assert_not_called()
 
 
 if __name__ == "__main__":

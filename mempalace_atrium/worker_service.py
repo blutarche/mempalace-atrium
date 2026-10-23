@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import signal
 import time
+from collections.abc import Callable
 
 from .embedding import load_chroma_minilm
 from .postgres import PostgresStore
@@ -53,6 +54,15 @@ def _run_worker_batch(
     return worker.run_once(limit=batch_limit)
 
 
+def _sleep_unless_stopped(seconds: float, stopped: Callable[[], bool]) -> None:
+    # Short slices keep SIGTERM/SIGINT responsive during a long idle sleep.
+    remaining = seconds
+    while remaining > 0 and not stopped():
+        slice_seconds = min(remaining, 1.0)
+        time.sleep(slice_seconds)
+        remaining -= slice_seconds
+
+
 def run_worker(
     dsn: str,
     *,
@@ -67,6 +77,7 @@ def run_worker(
     deadline_seconds: float,
     collection_prefix: str = DEFAULT_ATRIUM_QDRANT_COLLECTION_PREFIX,
     once: bool = False,
+    idle_interval_seconds: float | None = None,
 ) -> int:
     # Migrations run before the child loop so a timed-out child never owns
     # schema state. The actual PostgreSQL/Qdrant/embedding runtime is built in
@@ -74,6 +85,8 @@ def run_worker(
     store = PostgresStore(dsn)
     store.apply_migrations()
     stop = False
+    if idle_interval_seconds is None:
+        idle_interval_seconds = interval_seconds
 
     def request_stop(_signal: int, _frame: object) -> None:
         nonlocal stop
@@ -82,7 +95,7 @@ def run_worker(
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     while not stop:
-        run_isolated_with_deadline(
+        result = run_isolated_with_deadline(
             lambda: _run_worker_batch(
                 dsn,
                 qdrant_url=qdrant_url,
@@ -99,7 +112,12 @@ def run_worker(
         )
         if once:
             break
-        time.sleep(interval_seconds)
+        # Idle backoff lets a serverless Postgres compute suspend between polls.
+        had_work = getattr(result, "claimed", 1) > 0
+        _sleep_unless_stopped(
+            interval_seconds if had_work else idle_interval_seconds,
+            lambda: stop,
+        )
     return 0
 
 
@@ -114,10 +132,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--embedding-device", default="coreml")
     parser.add_argument("--worker-id", default="atrium-index-worker")
     parser.add_argument("--interval-seconds", type=float, default=5.0)
+    parser.add_argument("--idle-interval-seconds", type=float, default=None)
     parser.add_argument("--batch-limit", type=int, default=32)
     parser.add_argument("--deadline-seconds", type=float, default=60.0)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
+    if args.idle_interval_seconds is not None:
+        if args.idle_interval_seconds <= 0:
+            parser.error("--idle-interval-seconds must be greater than 0")
+        if args.idle_interval_seconds < args.interval_seconds:
+            parser.error("--idle-interval-seconds must be >= --interval-seconds")
     try:
         qdrant_api_key = read_owner_secret_file(
             args.qdrant_api_key_file,
@@ -138,6 +162,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_limit=args.batch_limit,
         deadline_seconds=args.deadline_seconds,
         once=args.once,
+        idle_interval_seconds=args.idle_interval_seconds,
     )
 
 
