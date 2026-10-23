@@ -46,6 +46,62 @@ class _RecordingStore(InMemoryPostgres):
         }
 
 
+class CloudStartupTests(unittest.TestCase):
+    def test_qdrant_startup_does_not_restore_a_local_corpus(self) -> None:
+        store = MagicMock()
+        store.serving_generation_candidate_metadata.side_effect = AssertionError("bulk manifest read")
+        store.current_records.side_effect = AssertionError("bulk corpus read")
+        store.serving_projection_state.return_value = {
+            "collection_name": "verified-collection",
+        }
+        with (
+            patch("mempalace_atrium.service.PostgresStore", return_value=store),
+            patch("mempalace_atrium.service.QdrantProjectionBackend"),
+        ):
+            api = build_api("postgresql://test", qdrant_url="http://qdrant.test", qdrant_api_key="test")
+        self.assertIsNone(api.projection.serving_generation())
+        store.serving_generation_candidate_metadata.assert_not_called()
+        store.current_records.assert_not_called()
+
+    def test_qdrant_failure_after_lightweight_startup_keeps_canonical_search(self) -> None:
+        store = InMemoryPostgres()
+        result = store.submit(SubmitRequest(operation_id="startup-op", content="canonical fallback"))
+        store.apply_migrations = lambda: None
+        store.serving_generation_candidate_metadata = MagicMock(side_effect=AssertionError("bulk manifest read"))
+        store.serving_projection_state = lambda alias: {
+            "alias": alias,
+            "checkpoint_generation_id": "checkpoint",
+            "collection_name": "verified-collection",
+            "checkpoint_source_sequence": result.canonical_sequence,
+            "applied_through_sequence": result.canonical_sequence,
+        }
+        backend = MagicMock()
+        backend.requires_durable_projection_state = True
+        backend.alias = "mempalace-atrium--serving"
+        backend.search.side_effect = RuntimeError("unavailable")
+        with (
+            patch("mempalace_atrium.service.PostgresStore", return_value=store),
+            patch("mempalace_atrium.service.QdrantProjectionBackend", return_value=backend),
+        ):
+            api = build_api("postgresql://test", qdrant_url="http://qdrant.test", qdrant_api_key="test")
+        found = api.memory_search("fallback")
+        self.assertEqual([hit.memory_id for hit in found.hits], [result.memory_id])
+        self.assertEqual(found.indexed_through_seq, result.canonical_sequence)
+        self.assertEqual(found.serving_generation_id, "checkpoint")
+        self.assertEqual(found.error_code, "QDRANT_UNAVAILABLE")
+
+    def test_without_qdrant_startup_still_restores_the_verified_local_projection(self) -> None:
+        store = MagicMock()
+        with (
+            patch("mempalace_atrium.service.PostgresStore", return_value=store),
+            patch("mempalace_atrium.service.ProjectionManager") as projection,
+        ):
+            build_api("postgresql://test")
+        projection.return_value.restore_serving_generation.assert_called_once_with(
+            store, store.serving_generation_candidate_metadata.return_value,
+        )
+
+
 class ServiceTests(unittest.TestCase):
     def test_build_api_binds_scoped_qdrant_to_the_durable_cursor_collection(self) -> None:
         store = MagicMock()

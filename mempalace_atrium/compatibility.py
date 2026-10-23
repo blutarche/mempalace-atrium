@@ -12,6 +12,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Mapping
 
 from .errors import MemoryNotFound
+from .filters import filed_at_matches as _filed_at_matches
 from .hashing import canonical_json, content_hash
 
 
@@ -565,18 +566,6 @@ def _parse_time(value: Any, name: str) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def _filed_at_matches(value: Any, since: datetime | None, before: datetime | None) -> bool:
-    if since is None and before is None:
-        return True
-    try:
-        parsed = _parse_time(value, "filed_at") if value else None
-    except CompatibilityCallError:
-        return False
-    if parsed is None:
-        return False
-    return (since is None or parsed >= since) and (before is None or parsed < before)
-
-
 def _temporal_key(value: str | None, *, end: bool = False) -> str | None:
     if value is None:
         return None
@@ -706,12 +695,6 @@ class MCPCompatibilityAdapter:
             "error": {"code": code, "message": message, "tool": tool},
         }
 
-    def _records(self, *, include_tombstones: bool = False) -> list[Any]:
-        records = list(self.store.current_records())
-        if include_tombstones:
-            return records
-        return [record for record in records if not record.tombstone]
-
     @staticmethod
     def _drawer_payload(record: Any, *, preview: bool = False) -> dict[str, Any]:
         metadata = dict(record.metadata)
@@ -731,16 +714,14 @@ class MCPCompatibilityAdapter:
         }
 
     def _status(self, _arguments: Mapping[str, Any]) -> dict[str, Any]:
-        records = self._records()
-        wings: dict[str, int] = defaultdict(int)
+        total, wings, taxonomy = self.store.compatibility_summary()
         rooms: dict[str, int] = defaultdict(int)
-        for record in records:
-            metadata = dict(record.metadata)
-            wings[str(metadata.get("wing") or "unknown")] += 1
-            rooms[str(metadata.get("room") or "unknown")] += 1
+        for grouped_rooms in taxonomy.values():
+            for room, count in grouped_rooms.items():
+                rooms[room] += count
         health = self.api.memory_health()
         return {
-            "total_drawers": len(records),
+            "total_drawers": total,
             "wings": dict(sorted(wings.items())),
             "rooms": dict(sorted(rooms.items())),
             "protocol": "mempalace-atrium-postgresql-compat-v1",
@@ -755,54 +736,34 @@ class MCPCompatibilityAdapter:
 
     def _list_rooms(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         wing = _optional_text(arguments, "wing")
-        rooms: dict[str, int] = defaultdict(int)
-        for record in self._records():
-            metadata = dict(record.metadata)
-            if wing and metadata.get("wing") != wing:
-                continue
-            rooms[str(metadata.get("room") or "unknown")] += 1
-        return {"wing": wing or "all", "rooms": dict(sorted(rooms.items()))}
+        return {"wing": wing or "all", "rooms": self.store.compatibility_rooms(wing)}
 
     def _get_taxonomy(self, _arguments: Mapping[str, Any]) -> dict[str, Any]:
-        taxonomy: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-        for record in self._records():
-            metadata = dict(record.metadata)
-            wing = str(metadata.get("wing") or "unknown")
-            room = str(metadata.get("room") or "unknown")
-            taxonomy[wing][room] += 1
-        return {"taxonomy": {wing: dict(sorted(rooms.items())) for wing, rooms in sorted(taxonomy.items())}}
-
-    def _filtered_records(self, arguments: Mapping[str, Any]) -> list[Any]:
-        wing = _optional_text(arguments, "wing")
-        room = _optional_text(arguments, "room")
-        since = _parse_time(arguments.get("since"), "since")
-        before = _parse_time(arguments.get("before"), "before")
-        if since is not None and before is not None and since >= before:
-            raise CompatibilityCallError("INVALID_ARGUMENT", "since must be earlier than before")
-        result = []
-        for record in self._records():
-            metadata = dict(record.metadata)
-            if wing and metadata.get("wing") != wing:
-                continue
-            if room and metadata.get("room") != room:
-                continue
-            if not _filed_at_matches(metadata.get("filed_at"), since, before):
-                continue
-            source_file = _optional_text(arguments, "source_file")
-            if source_file and metadata.get("source_file") != source_file:
-                continue
-            result.append(record)
-        return result
+        _total, _wings, taxonomy = self.store.compatibility_summary()
+        return {"taxonomy": taxonomy}
 
     def _list_drawers(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         limit = _bounded_int(arguments.get("limit"), "limit", default=20, low=1, high=100)
         offset = _bounded_int(arguments.get("offset"), "offset", default=0, low=0, high=10**9)
-        records = self._filtered_records(arguments)
-        records.sort(key=lambda item: (item.canonical_sequence, item.memory_id), reverse=True)
-        page = records[offset : offset + limit]
+        wing = _optional_text(arguments, "wing")
+        room = _optional_text(arguments, "room")
+        source_file = _optional_text(arguments, "source_file")
+        since = _parse_time(arguments.get("since"), "since")
+        before = _parse_time(arguments.get("before"), "before")
+        if since is not None and before is not None and since >= before:
+            raise CompatibilityCallError("INVALID_ARGUMENT", "since must be earlier than before")
+        page, total = self.store.compatibility_list_records(
+            wing=wing,
+            room=room,
+            source_file=source_file,
+            since=since,
+            before=before,
+            limit=limit,
+            offset=offset,
+        )
         return {
             "drawers": [self._drawer_payload(record, preview=True) for record in page],
-            "total": len(records),
+            "total": total,
             "count": len(page),
             "offset": offset,
             "limit": limit,
@@ -881,9 +842,8 @@ class MCPCompatibilityAdapter:
             raise CompatibilityCallError("INVALID_ARGUMENT", "threshold must be between 0 and 1")
         digest = content_hash(content)
         matches = []
-        for record in self._records():
-            if record.content_hash != digest:
-                continue
+        records, _total = self.store.compatibility_list_records(content_digest=digest)
+        for record in reversed(records):
             metadata = dict(record.metadata)
             matches.append(
                 {
@@ -912,7 +872,7 @@ class MCPCompatibilityAdapter:
         added_by = _optional_text(arguments, "added_by") or "mcp"
         assert wing is not None and room is not None
         drawer_id, operation_id = self._drawer_ids(wing, room, content)
-        duplicate = next((record for record in self._records() if record.content_hash == content_hash(content)), None)
+        duplicate = self.store.compatibility_find_content_hash(content_hash(content))
         if duplicate is not None:
             return {"success": True, "reason": "already_exists", "drawer_id": duplicate.memory_id}
         metadata = {
@@ -1056,7 +1016,8 @@ class MCPCompatibilityAdapter:
         dry_run = arguments.get("dry_run", True)
         if not isinstance(dry_run, bool):
             raise CompatibilityCallError("INVALID_ARGUMENT", "dry_run must be a boolean")
-        matches = [record for record in self._records() if dict(record.metadata).get("source_file") == source_file]
+        records, _total = self.store.compatibility_list_records(source_file=source_file)
+        matches = list(reversed(records))
         sample = []
         seen: set[tuple[str, str]] = set()
         for record in matches:
@@ -1126,20 +1087,14 @@ class MCPCompatibilityAdapter:
         agent_name = agent_name.lower()
         wing = _optional_text(arguments, "wing")
         last_n = _bounded_int(arguments.get("last_n"), "last_n", default=10, low=1, high=100)
-        records = []
-        for record in self._records():
-            metadata = dict(record.metadata)
-            if metadata.get("room") != "diary" or str(metadata.get("agent", "")).lower() != agent_name:
-                continue
-            if wing and metadata.get("wing") != wing:
-                continue
-            records.append(record)
-        records.sort(key=lambda item: (dict(item.metadata).get("filed_at", ""), item.canonical_sequence), reverse=True)
+        records, total = self.store.compatibility_list_records(
+            wing=wing, room="diary", agent=agent_name, diary_order=True, limit=last_n,
+        )
         entries = []
-        for record in records[:last_n]:
+        for record in records:
             metadata = dict(record.metadata)
             entries.append({"date": metadata.get("date", ""), "timestamp": metadata.get("filed_at", ""), "topic": metadata.get("topic", ""), "content": record.content})
-        return {"agent": agent_name, "entries": entries, "total": len(records), "showing": len(entries)}
+        return {"agent": agent_name, "entries": entries, "total": total, "showing": len(entries)}
 
     def _mine(self, _arguments: Mapping[str, Any]) -> dict[str, Any]:
         raise CompatibilityCallError("UNSUPPORTED_OPERATION", "directory mining is disabled; submit canonical records instead")
@@ -1187,7 +1142,7 @@ class MCPCompatibilityAdapter:
         return {
             "success": True,
             "message": "Replacement view refreshed; PostgreSQL remains canonical",
-            "drawers": len(self._records()),
+            "drawers": self.store.compatibility_summary()[0],
             "qdrant": "optional-derived",
         }
 
@@ -1254,17 +1209,14 @@ class MCPCompatibilityAdapter:
 
     def _graph_nodes(self) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
         room_data: dict[str, dict[str, Any]] = defaultdict(lambda: {"wings": set(), "halls": set(), "count": 0})
-        for record in self._records():
-            metadata = dict(record.metadata)
-            room = metadata.get("room")
-            wing = metadata.get("wing")
+        for wing, room, hall, count in self.store.compatibility_graph_counts():
             if not room or not wing:
                 continue
             node = room_data[str(room)]
             node["wings"].add(str(wing))
-            if metadata.get("hall"):
-                node["halls"].add(str(metadata["hall"]))
-            node["count"] += 1
+            if hall:
+                node["halls"].add(str(hall))
+            node["count"] += count
         nodes = {
             room: {"wings": sorted(data["wings"]), "halls": sorted(data["halls"]), "count": data["count"], "dates": []}
             for room, data in room_data.items()

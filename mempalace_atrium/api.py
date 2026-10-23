@@ -6,7 +6,6 @@ from dataclasses import asdict, is_dataclass
 from decimal import Decimal
 from typing import Any, Mapping
 
-from .errors import MemoryNotFound
 from .hashing import content_hash
 from .models import SearchHit, SearchResult, SubmitRequest
 
@@ -356,10 +355,10 @@ class MemoryAPI:
         tombstone the same memory while the worker is catching up.
         """
         current_hits: list[SearchHit] = []
+        records = self.store.get_memories([hit.memory_id for hit in hits])
         for hit in hits:
-            try:
-                record = self.store.get_memory(hit.memory_id)
-            except MemoryNotFound:
+            record = records.get(hit.memory_id)
+            if record is None:
                 continue
             if (
                 record.tombstone

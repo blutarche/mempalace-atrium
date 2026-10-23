@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -15,7 +15,8 @@ from .errors import (
     OperationConflict,
     QueueFull,
 )
-from .hashing import canonical_json, content_hash, payload_hash
+from .filters import filed_at_matches
+from .hashing import canonical_json, content_hash
 from .models import (
     MemoryRecord,
     OperationStatus,
@@ -91,6 +92,8 @@ class PostgresStore:
             with conn.cursor() as cur:
                 cur.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", (alias,))
                 acquired = bool(cur.fetchone()[0])
+            # Session locks survive commit; network indexing must not hold an idle transaction.
+            conn.commit()
             yield acquired
         finally:
             if acquired:
@@ -151,9 +154,10 @@ class PostgresStore:
         if request.tombstone and request.content:
             raise ValueError("tombstones cannot carry content")
         payload = request.payload()
-        request_hash = payload_hash(payload)
         payload_json = canonical_json(payload)
-        payload_bytes = len(payload_json.encode("utf-8"))
+        encoded_payload = payload_json.encode("utf-8")
+        request_hash = hashlib.sha256(encoded_payload).hexdigest()
+        payload_bytes = len(encoded_payload)
         dedupe_key = None
         if request.source_event_id is not None:
             dedupe_key = "\0".join(
@@ -243,7 +247,7 @@ class PostgresStore:
                                 request.expected_revision,
                                 dedupe_key,
                                 json.dumps({"_hash": request_hash}),
-                                payload_json,
+                                "{}",
                                 payload_bytes,
                                 sequence,
                             ),
@@ -436,6 +440,27 @@ class PostgresStore:
         finally:
             conn.close()
 
+    def get_memories(self, memory_ids: list[str]) -> dict[str, MemoryRecord]:
+        if not memory_ids:
+            return {}
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT memory_id, revision, parent_revision, content, metadata_json,
+                               content_hash, tombstone, operation_id, canonical_sequence,
+                               EXTRACT(EPOCH FROM created_at), extractor_version,
+                               embedding_model_version, preprocessing_version
+                        FROM memory_current WHERE memory_id = ANY(%s)
+                        """,
+                        (list(dict.fromkeys(memory_ids)),),
+                    )
+                    return {row[0]: _memory_record(row) for row in cur.fetchall()}
+        finally:
+            conn.close()
+
     def current_records(self, watermark: int | None = None) -> list[MemoryRecord]:
         conn = self._connect()
         try:
@@ -473,6 +498,172 @@ class PostgresStore:
                             (watermark,),
                         )
                     return [_memory_record(row) for row in cur.fetchall()]
+        finally:
+            conn.close()
+
+    def compatibility_summary(self) -> tuple[int, dict[str, int], dict[str, dict[str, int]]]:
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT metadata_json->'wing', metadata_json->'room',
+                               COUNT(*)
+                        FROM memory_current
+                        WHERE NOT tombstone
+                        GROUP BY 1, 2
+                        ORDER BY 1, 2
+                        """
+                    )
+                    rows = cur.fetchall()
+            wings: dict[str, int] = {}
+            taxonomy: dict[str, dict[str, int]] = {}
+            total = 0
+            for wing, room, count in rows:
+                wing, room, count = str(wing or "unknown"), str(room or "unknown"), int(count)
+                total += count
+                wings[wing] = wings.get(wing, 0) + count
+                rooms = taxonomy.setdefault(wing, {})
+                rooms[room] = rooms.get(room, 0) + count
+            return total, dict(sorted(wings.items())), {
+                wing: dict(sorted(rooms.items())) for wing, rooms in sorted(taxonomy.items())
+            }
+        finally:
+            conn.close()
+
+    def compatibility_rooms(self, wing: str | None = None) -> dict[str, int]:
+        where = "NOT tombstone"
+        args: tuple[Any, ...] = ()
+        if wing:
+            where += " AND metadata_json->'wing' = to_jsonb(%s::text)"
+            args = (wing,)
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        SELECT metadata_json->'room', COUNT(*)
+                        FROM memory_current
+                        WHERE {where}
+                        GROUP BY 1 ORDER BY 1
+                        """,
+                        args,
+                    )
+                    rooms: dict[str, int] = {}
+                    for room, count in cur.fetchall():
+                        room = str(room or "unknown")
+                        rooms[room] = rooms.get(room, 0) + int(count)
+                    return dict(sorted(rooms.items()))
+        finally:
+            conn.close()
+
+    def compatibility_list_records(
+        self,
+        *,
+        wing: str | None = None,
+        room: str | None = None,
+        source_file: str | None = None,
+        since: datetime | None = None,
+        before: datetime | None = None,
+        content_digest: str | None = None,
+        agent: str | None = None,
+        diary_order: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[MemoryRecord], int]:
+        conditions = ["NOT tombstone"]
+        args: list[Any] = []
+        for key, value in (("wing", wing), ("room", room), ("source_file", source_file)):
+            if value:
+                conditions.append(f"metadata_json->'{key}' = to_jsonb(%s::text)")
+                args.append(value)
+        if content_digest is not None:
+            conditions.append("content_hash = %s")
+            args.append(content_digest)
+        where = " AND ".join(conditions)
+        columns = "memory_id, revision, parent_revision, content, metadata_json, content_hash, tombstone, operation_id, canonical_sequence, EXTRACT(EPOCH FROM created_at), extractor_version, embedding_model_version, preprocessing_version"
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                    if since is not None or before is not None or agent is not None or diary_order:
+                        # Python ISO parsing and Unicode casing are public behavior.
+                        # Select small fields first and fetch content only for the page.
+                        cur.execute(f"""
+                            SELECT memory_id,
+                                   COALESCE(metadata_json->'filed_at', '\"\"'::jsonb),
+                                   COALESCE(metadata_json->'agent', '\"\"'::jsonb),
+                                   canonical_sequence
+                            FROM memory_current WHERE {where}
+                            ORDER BY canonical_sequence, memory_id
+                        """, tuple(args))
+                        matches = [row for row in cur.fetchall()
+                                   if filed_at_matches(row[1], since, before)
+                                   and (agent is None or str(row[2]).lower() == agent)]
+                        order = (lambda row: (row[1], row[3])) if diary_order else (lambda row: (row[3], row[0]))
+                        matches.sort(key=order, reverse=True)
+                        total = len(matches)
+                        page = matches[offset:offset + limit] if limit is not None else matches
+                        ids = [row[0] for row in page]
+                        if not ids:
+                            return [], total
+                        cur.execute(f"""
+                            SELECT {columns} FROM memory_current
+                            WHERE memory_id = ANY(%s)
+                            ORDER BY array_position(%s::text[], memory_id)
+                        """, (ids, ids))
+                        return [_memory_record(row) for row in cur.fetchall()], total
+                    cur.execute(f"SELECT COUNT(*) FROM memory_current WHERE {where}", tuple(args))
+                    total = int(cur.fetchone()[0])
+                    query = f"SELECT {columns} FROM memory_current WHERE {where} ORDER BY canonical_sequence DESC, memory_id DESC"
+                    query_args = list(args)
+                    if limit is not None:
+                        query += " LIMIT %s OFFSET %s"
+                        query_args.extend((limit, offset))
+                    cur.execute(query, tuple(query_args))
+                    records = [_memory_record(row) for row in cur.fetchall()]
+                    return records, total
+        finally:
+            conn.close()
+
+    def compatibility_graph_counts(self) -> list[tuple[Any, Any, Any, int]]:
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        SELECT metadata_json->'wing', metadata_json->'room',
+                               metadata_json->'hall', COUNT(*)
+                        FROM memory_current WHERE NOT tombstone
+                        GROUP BY 1, 2, 3
+                    """)
+                    return [(wing, room, hall, int(count)) for wing, room, hall, count in cur.fetchall()]
+        finally:
+            conn.close()
+
+    def compatibility_find_content_hash(self, digest: str) -> MemoryRecord | None:
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT memory_id, revision, parent_revision, content, metadata_json,
+                               content_hash, tombstone, operation_id, canonical_sequence,
+                               EXTRACT(EPOCH FROM created_at), extractor_version,
+                               embedding_model_version, preprocessing_version
+                        FROM memory_current
+                        WHERE NOT tombstone AND content_hash = %s
+                        ORDER BY canonical_sequence, memory_id
+                        LIMIT 1
+                        """,
+                        (digest,),
+                    )
+                    row = cur.fetchone()
+                    return None if row is None else _memory_record(row)
         finally:
             conn.close()
 
@@ -698,7 +889,7 @@ class PostgresStore:
                         (list(states),),
                     )
                     count, bytes_used, oldest = cur.fetchone()
-                    age = None if oldest is None else max(0.0, time.time() - oldest)
+                    age = None if oldest is None else max(0.0, time.time() - _timestamp(oldest))
                     return QueueStatus(int(count), int(bytes_used), age)
         finally:
             conn.close()

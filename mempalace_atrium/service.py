@@ -95,17 +95,17 @@ def build_api(
     tenant_id: str = "mempalace-atrium",
     environment: str = "unspecified",
 ) -> MemoryAPI:
-    """Build the stateless facade and restore a verified serving watermark."""
+    """Build the facade using the configured serving backend's watermark."""
     store = PostgresStore(dsn)
     store.apply_migrations()
     projection = ProjectionManager()
-    try:
-        metadata = store.serving_generation_candidate_metadata()
-        projection.restore_serving_generation(store, metadata)
-    except ProjectionValidationError:
-        # A stale or corrupt projection record must not make canonical reads
-        # unavailable. The facade will report degraded retrieval instead.
-        pass
+    if not qdrant_url:
+        try:
+            metadata = store.serving_generation_candidate_metadata()
+            projection.restore_serving_generation(store, metadata)
+        except ProjectionValidationError:
+            # Canonical reads remain available when the local projection is invalid.
+            pass
     if embedding_model not in {"deterministic", "minilm"}:
         raise ValueError("embedding_model must be deterministic or minilm")
     semantic_backend = None

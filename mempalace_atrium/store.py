@@ -5,6 +5,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Callable
 
 from .errors import (
@@ -15,6 +16,7 @@ from .errors import (
     OperationConflict,
     QueueFull,
 )
+from .filters import filed_at_matches
 from .hashing import canonical_json, content_hash, payload_hash
 from .models import (
     MemoryRecord,
@@ -348,6 +350,101 @@ class InMemoryPostgres:
                 records,
                 key=lambda record: (record.canonical_sequence, record.memory_id),
             )
+
+    def get_memories(self, memory_ids: list[str]) -> dict[str, MemoryRecord]:
+        with self._lock:
+            return {key: self._current[key] for key in memory_ids if key in self._current}
+
+    def compatibility_summary(self) -> tuple[int, dict[str, int], dict[str, dict[str, int]]]:
+        with self._lock:
+            wings: dict[str, int] = {}
+            taxonomy: dict[str, dict[str, int]] = {}
+            total = 0
+            for record in self._current.values():
+                if record.tombstone:
+                    continue
+                metadata = dict(record.metadata)
+                wing = str(metadata.get("wing") or "unknown")
+                room = str(metadata.get("room") or "unknown")
+                total += 1
+                wings[wing] = wings.get(wing, 0) + 1
+                rooms = taxonomy.setdefault(wing, {})
+                rooms[room] = rooms.get(room, 0) + 1
+            return total, dict(sorted(wings.items())), {
+                wing: dict(sorted(rooms.items())) for wing, rooms in sorted(taxonomy.items())
+            }
+
+    def compatibility_rooms(self, wing: str | None = None) -> dict[str, int]:
+        with self._lock:
+            rooms: dict[str, int] = {}
+            for record in self._current.values():
+                if record.tombstone:
+                    continue
+                metadata = dict(record.metadata)
+                if wing and metadata.get("wing") != wing:
+                    continue
+                room = str(metadata.get("room") or "unknown")
+                rooms[room] = rooms.get(room, 0) + 1
+            return dict(sorted(rooms.items()))
+
+    def compatibility_list_records(
+        self,
+        *,
+        wing: str | None = None,
+        room: str | None = None,
+        source_file: str | None = None,
+        since: datetime | None = None,
+        before: datetime | None = None,
+        content_digest: str | None = None,
+        agent: str | None = None,
+        diary_order: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[MemoryRecord], int]:
+        with self._lock:
+            matches = []
+            for record in self._current.values():
+                if record.tombstone:
+                    continue
+                metadata = dict(record.metadata)
+                if wing and metadata.get("wing") != wing:
+                    continue
+                if room and metadata.get("room") != room:
+                    continue
+                if source_file and metadata.get("source_file") != source_file:
+                    continue
+                if content_digest is not None and record.content_hash != content_digest:
+                    continue
+                if agent is not None and str(metadata.get("agent", "")).lower() != agent:
+                    continue
+                if not filed_at_matches(metadata.get("filed_at"), since, before):
+                    continue
+                matches.append(record)
+            order = (lambda item: (dict(item.metadata).get("filed_at", ""), item.canonical_sequence)) if diary_order else (lambda item: (item.canonical_sequence, item.memory_id))
+            matches.sort(key=order, reverse=True)
+            total = len(matches)
+            if limit is not None:
+                matches = matches[offset : offset + limit]
+            return matches, total
+
+    def compatibility_graph_counts(self) -> list[tuple[Any, Any, Any, int]]:
+        with self._lock:
+            groups: dict[tuple[str, str, str], int] = {}
+            for record in self._current.values():
+                metadata = dict(record.metadata)
+                if record.tombstone or not metadata.get("wing") or not metadata.get("room"):
+                    continue
+                key = (str(metadata["wing"]), str(metadata["room"]), str(metadata.get("hall") or ""))
+                groups[key] = groups.get(key, 0) + 1
+            return [(wing, room, hall, count) for (wing, room, hall), count in groups.items()]
+
+    def compatibility_find_content_hash(self, digest: str) -> MemoryRecord | None:
+        with self._lock:
+            matches = [
+                record for record in self._current.values()
+                if not record.tombstone and record.content_hash == digest
+            ]
+            return min(matches, key=lambda record: (record.canonical_sequence, record.memory_id), default=None)
 
     def search_canonical(
         self,

@@ -4,6 +4,7 @@ import argparse
 import signal
 import time
 from collections.abc import Callable
+from typing import Any
 
 from .embedding import load_chroma_minilm
 from .postgres import PostgresStore
@@ -15,6 +16,17 @@ from .qdrant import (
 )
 from .secret_files import read_owner_secret_file
 from .worker import IndexWorker, run_isolated_with_deadline
+
+
+class _LazyMiniLMVectorizer:
+    def __init__(self, device: str) -> None:
+        self.device = device
+        self._provider: Any | None = None
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        if self._provider is None:
+            self._provider = load_chroma_minilm(device=self.device)
+        return self._provider.embed_documents(texts)
 
 
 def _run_worker_batch(
@@ -34,7 +46,7 @@ def _run_worker_batch(
     store = PostgresStore(dsn)
     vectorizer = None
     if embedding_model == "minilm":
-        vectorizer = load_chroma_minilm(device=embedding_device)
+        vectorizer = _LazyMiniLMVectorizer(embedding_device)
     backend = QdrantProjectionBackend(
         qdrant_url,
         alias=alias,

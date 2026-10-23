@@ -120,6 +120,82 @@ class WorkerServiceTests(unittest.TestCase):
         worker_type.assert_called_once()
         self.assertGreater(worker_type.call_args.kwargs["lease_seconds"], 60.0)
 
+    def test_empty_minilm_batch_does_not_load_embedding_model(self) -> None:
+        with (
+            patch("mempalace_atrium.worker_service.PostgresStore"),
+            patch("mempalace_atrium.worker_service.IndexWorker") as worker_type,
+            patch("mempalace_atrium.worker_service.load_chroma_minilm") as load_model,
+        ):
+            worker_type.return_value.run_once.return_value = WorkerRun(
+                claimed=0, indexed=0, failed=0, quarantined=0
+            )
+            result = _run_worker_batch(
+                "postgresql://test",
+                qdrant_url="http://127.0.0.1:6339",
+                qdrant_api_key="test-token",
+                alias="mempalace-atrium-stage--serving",
+                collection_prefix="mempalace-atrium-stage--generation",
+                embedding_model="minilm",
+                embedding_device="coreml",
+                worker_id="test-worker",
+                batch_limit=32,
+                deadline_seconds=60.0,
+            )
+
+        self.assertEqual(result.claimed, 0)
+        load_model.assert_not_called()
+
+    def test_minilm_loads_once_on_actual_embedding_calls(self) -> None:
+        provider = MagicMock()
+        provider.embed_documents.side_effect = [
+            [[1.0], [2.0]],
+            [[3.0]],
+        ]
+        observed: dict[str, object] = {}
+
+        def run_once(*, limit):
+            load_model.assert_not_called()
+            backend = observed["backend"]
+            observed["first_vectors"] = backend._embed_texts(["first", "second"])
+            observed["second_vectors"] = backend._embed_texts(["third"])
+            return WorkerRun(claimed=3, indexed=3, failed=0, quarantined=0)
+
+        def make_worker(*_args, **kwargs):
+            observed["backend"] = kwargs["projection_backend"]
+            worker = MagicMock()
+            worker.run_once.side_effect = run_once
+            return worker
+
+        with (
+            patch("mempalace_atrium.worker_service.PostgresStore"),
+            patch("mempalace_atrium.worker_service.IndexWorker", side_effect=make_worker),
+            patch(
+                "mempalace_atrium.worker_service.load_chroma_minilm",
+                return_value=provider,
+            ) as load_model,
+        ):
+            result = _run_worker_batch(
+                "postgresql://test",
+                qdrant_url="http://127.0.0.1:6339",
+                qdrant_api_key="test-token",
+                alias="mempalace-atrium-stage--serving",
+                collection_prefix="mempalace-atrium-stage--generation",
+                embedding_model="minilm",
+                embedding_device="coreml",
+                worker_id="test-worker",
+                batch_limit=32,
+                deadline_seconds=60.0,
+            )
+
+        self.assertEqual(result.claimed, 3)
+        load_model.assert_called_once_with(device="coreml")
+        self.assertEqual(
+            provider.embed_documents.call_args_list,
+            [unittest.mock.call(["first", "second"]), unittest.mock.call(["third"])],
+        )
+        self.assertEqual(observed["first_vectors"], [[1.0], [2.0]])
+        self.assertEqual(observed["second_vectors"], [[3.0]])
+
     def test_idle_batch_sleeps_the_idle_interval(self) -> None:
         sleep = _run_one_batch_then_stop(
             WorkerRun(claimed=0, indexed=0, failed=0, quarantined=0),
