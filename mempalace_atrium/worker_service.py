@@ -50,6 +50,8 @@ def _run_worker_batch(
         indexer=None,
         projection_backend=backend,
         deadline_seconds=deadline_seconds,
+        # The lease must outlive the killable batch deadline, or completion is fenced out.
+        lease_seconds=deadline_seconds + 30.0,
     )
     return worker.run_once(limit=batch_limit)
 

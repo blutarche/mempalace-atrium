@@ -7,7 +7,12 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from mempalace_atrium.models import WorkerRun
-from mempalace_atrium.worker_service import _sleep_unless_stopped, main, run_worker
+from mempalace_atrium.worker_service import (
+    _run_worker_batch,
+    _sleep_unless_stopped,
+    main,
+    run_worker,
+)
 
 
 def _run_one_batch_then_stop(run_result, **overrides):
@@ -92,6 +97,28 @@ class WorkerServiceTests(unittest.TestCase):
             batch_limit=32,
             deadline_seconds=12.5,
         )
+
+    def test_batch_lease_outlives_the_hard_batch_deadline(self) -> None:
+        with (
+            patch("mempalace_atrium.worker_service.PostgresStore"),
+            patch("mempalace_atrium.worker_service.QdrantProjectionBackend"),
+            patch("mempalace_atrium.worker_service.IndexWorker") as worker_type,
+        ):
+            _run_worker_batch(
+                "postgresql://test",
+                qdrant_url="http://127.0.0.1:6339",
+                qdrant_api_key="test-token",
+                alias="mempalace-atrium-stage--serving",
+                collection_prefix="mempalace-atrium-stage--generation",
+                embedding_model="deterministic",
+                embedding_device="cpu",
+                worker_id="test-worker",
+                batch_limit=32,
+                deadline_seconds=60.0,
+            )
+
+        worker_type.assert_called_once()
+        self.assertGreater(worker_type.call_args.kwargs["lease_seconds"], 60.0)
 
     def test_idle_batch_sleeps_the_idle_interval(self) -> None:
         sleep = _run_one_batch_then_stop(
