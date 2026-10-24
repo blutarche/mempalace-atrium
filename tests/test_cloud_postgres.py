@@ -4,24 +4,27 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
 import threading
+import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from unittest.mock import patch
 
 import pytest
 
 from mempalace_atrium.api import MemoryAPI
-from mempalace_atrium.hashing import canonical_json
+from mempalace_atrium.hashing import canonical_json, content_hash
 from mempalace_atrium.models import SearchHit, SubmitRequest
-from mempalace_atrium.postgres import PostgresStore
+from mempalace_atrium.postgres import MIGRATION_DIR, PostgresStore
 from mempalace_atrium.projection import ProjectionManager
 from mempalace_atrium.service import build_api, make_server
 from mempalace_atrium.store import InMemoryPostgres
 
 
-@pytest.fixture
-def database():
+@contextmanager
+def _disposable_schema():
     dsn = os.environ.get("ATRIUM_TEST_PG_DSN")
     if not dsn:
         pytest.skip("ATRIUM_TEST_PG_DSN must point to a disposable local PostgreSQL")
@@ -37,13 +40,32 @@ def database():
     def connect():
         return psycopg.connect(dsn, options=f"-c search_path={schema},pg_catalog")
 
-    store = PostgresStore(connection_factory=connect)
-    store.apply_migrations()
     try:
-        yield store, connect
+        yield PostgresStore(connection_factory=connect), connect
     finally:
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+@pytest.fixture
+def database():
+    with _disposable_schema() as (store, connect):
+        store.apply_migrations()
+        yield store, connect
+
+
+@pytest.fixture
+def pre_pointer_database(tmp_path):
+    """A schema migrated only through 008, before memory_current became a pointer."""
+    legacy = tmp_path / "migrations"
+    legacy.mkdir()
+    for path in sorted(MIGRATION_DIR.glob("*.sql")):
+        if path.name < "009":
+            shutil.copy(path, legacy / path.name)
+    with _disposable_schema() as (store, connect):
+        with patch("mempalace_atrium.postgres.MIGRATION_DIR", legacy):
+            store.apply_migrations()
+        yield store, connect
 
 
 def test_postgres_filters_and_counts_match_the_in_memory_contract(database):
@@ -310,3 +332,440 @@ def test_migration_008_clears_persisted_generation_manifests(database):
         ).fetchone()
     assert row == (None, "a" * 64)
     assert nullable == "YES"
+
+
+def _head_and_revision(conn, memory_id, revision):
+    head = conn.execute(
+        "SELECT canonical_sequence, tombstone, content_hash, search_vector::text FROM memory_current WHERE memory_id = %s",
+        (memory_id,),
+    ).fetchone()
+    expected = conn.execute(
+        """
+        SELECT canonical_sequence, tombstone, content_hash, to_tsvector('simple', content)::text
+        FROM memory_revisions WHERE memory_id = %s AND revision = %s
+        """,
+        (memory_id, revision),
+    ).fetchone()
+    return head, expected
+
+
+def test_memory_current_cannot_point_at_a_missing_revision(database):
+    import psycopg
+
+    store, connect = database
+    store.submit(SubmitRequest(operation_id="pointer-1", memory_id="pointer", content="pointer body"))
+    for statement in (
+        "UPDATE memory_current SET revision = 99 WHERE memory_id = 'pointer'",
+        "INSERT INTO memory_current (memory_id, revision) VALUES ('ghost', 1)",
+    ):
+        with connect() as conn:
+            with pytest.raises(psycopg.errors.ForeignKeyViolation):
+                conn.execute(statement)
+            conn.rollback()
+    with connect() as conn:
+        conn.execute("ALTER TABLE memory_current DISABLE TRIGGER memory_current_from_revision")
+        with pytest.raises(psycopg.errors.ForeignKeyViolation) as raised:
+            conn.execute("UPDATE memory_current SET revision = 99 WHERE memory_id = 'pointer'")
+        assert raised.value.diag.constraint_name == "memory_current_revision_fkey"
+        conn.rollback()
+    with connect() as conn:
+        heads = conn.execute(
+            """
+            SELECT c.memory_id, c.revision, count(r.revision)
+            FROM memory_current AS c
+            LEFT JOIN memory_revisions AS r USING (memory_id, revision)
+            GROUP BY 1, 2
+            """
+        ).fetchall()
+    assert heads == [("pointer", 1, 1)]
+    assert store.get_memory("pointer").content == "pointer body"
+
+
+def test_head_fields_follow_the_revision_it_points_to(database):
+    store, connect = database
+    first = store.submit(SubmitRequest(
+        operation_id="sync-1", memory_id="sync", content="Original Lantern words", metadata={"room": "one"},
+    ))
+    second = store.submit(SubmitRequest(
+        operation_id="sync-2", memory_id="sync", content="", tombstone=True, expected_revision=1,
+    ))
+    with connect() as conn:
+        conn.execute("UPDATE memory_current SET revision = 1 WHERE memory_id = 'sync'")
+        head, expected = _head_and_revision(conn, "sync", 1)
+    assert head == expected
+    assert head[:2] == (first.canonical_sequence, False)
+    record = store.get_memory("sync")
+    assert (record.revision, record.parent_revision, record.operation_id, record.content, record.metadata) == (
+        1, None, "sync-1", "Original Lantern words", {"room": "one"},
+    )
+    assert [hit.memory_id for hit in store.search_canonical("lantern")] == ["sync"]
+
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE memory_current
+            SET revision = 2, canonical_sequence = 0, tombstone = false, content_hash = %s,
+                search_vector = to_tsvector('simple', 'forged')
+            WHERE memory_id = 'sync'
+            """,
+            ("f" * 64,),
+        )
+        head, expected = _head_and_revision(conn, "sync", 2)
+    assert head == expected
+    assert head[:2] == (second.canonical_sequence, True)
+    assert store.search_canonical("forged") == []
+    assert store.search_canonical("lantern") == []
+
+
+class _HookedCursor:
+    def __init__(self, cursor, hook):
+        self._cursor = cursor
+        self._hook = hook
+
+    def __enter__(self):
+        self._cursor.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._cursor.__exit__(*exc)
+
+    def execute(self, query, params=None):
+        self._hook(query)
+        return self._cursor.execute(query, params)
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _HookedConnection:
+    def __init__(self, connection, hook):
+        self._connection = connection
+        self._hook = hook
+
+    def __enter__(self):
+        self._connection.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._connection.__exit__(*exc)
+
+    def cursor(self):
+        return _HookedCursor(self._connection.cursor(), self._hook)
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+def _race_first_writes(store, connect, first_request, second_request):
+    """Pause the first writer after it read the missing head; run the second meanwhile."""
+    paused, release = threading.Event(), threading.Event()
+
+    def pause_before_sequence(query):
+        if "nextval('memory_commit_seq')" in query and not paused.is_set():
+            paused.set()
+            assert release.wait(10)
+
+    holder = PostgresStore(connection_factory=lambda: _HookedConnection(connect(), pause_before_sequence))
+    results, errors = {}, {}
+
+    def write(name, writer, request):
+        try:
+            results[name] = writer.submit(request)
+        except Exception as exc:  # recorded for the assertion below
+            errors[name] = exc
+
+    first = threading.Thread(target=write, args=("first", holder, first_request))
+    first.start()
+    assert paused.wait(10)
+    second = threading.Thread(target=write, args=("second", store, second_request))
+    second.start()
+    deadline = time.monotonic() + 10
+    while second.is_alive() and time.monotonic() < deadline:
+        with connect() as conn:
+            if conn.execute("SELECT count(*) FROM pg_locks WHERE NOT granted").fetchone()[0]:
+                break
+        time.sleep(0.01)
+    release.set()
+    first.join(10)
+    second.join(10)
+    return results, errors
+
+
+def test_concurrent_first_writes_of_a_new_memory_serialize(database):
+    store, connect = database
+    results, errors = _race_first_writes(
+        store,
+        connect,
+        SubmitRequest(operation_id="race-first", memory_id="race", content="first body"),
+        SubmitRequest(operation_id="race-second", memory_id="race", content="second body"),
+    )
+    assert errors == {}
+    assert (results["first"].revision, results["second"].revision) == (1, 2)
+    assert not results["second"].replayed
+    head = store.get_memory("race")
+    assert (head.revision, head.parent_revision, head.operation_id, head.content) == (
+        2, 1, "race-second", "second body",
+    )
+    assert [record.operation_id for record in store.current_records(watermark=results["first"].canonical_sequence)] == ["race-first"]
+
+
+def test_concurrent_first_writes_of_one_operation_replay(database):
+    store, connect = database
+    request = SubmitRequest(operation_id="race-same", memory_id="race-same", content="same body")
+    results, errors = _race_first_writes(store, connect, request, request)
+    assert errors == {}
+    assert results["second"].replayed
+    assert (results["second"].revision, results["second"].canonical_sequence) == (
+        results["first"].revision, results["first"].canonical_sequence,
+    )
+    assert store.get_memory("race-same").revision == 1
+
+
+def _record_view(record):
+    return (
+        record.memory_id, record.revision, record.parent_revision, record.content,
+        dict(record.metadata), record.content_hash, record.tombstone, record.operation_id,
+        record.canonical_sequence, record.extractor_version, record.embedding_model_version,
+        record.preprocessing_version,
+    )
+
+
+_HEAD_WRITES = (
+    SubmitRequest(operation_id="h-1", memory_id="alpha", content="first alpha text", metadata={
+        "wing": "a", "room": "one", "source_file": "a.md", "filed_at": "2026-01-01T00:00:00Z"}),
+    SubmitRequest(operation_id="h-2", memory_id="beta", content="beta harbor text", metadata={
+        "wing": "b", "room": "one", "hall": "h", "agent": "Tester", "filed_at": "2026-01-02T00:00:00Z"}),
+    SubmitRequest(operation_id="h-3", memory_id="alpha", content="second alpha text", expected_revision=1, metadata={
+        "wing": "a", "room": "two", "source_file": "a.md", "filed_at": "2026-01-03T00:00:00Z"}),
+    SubmitRequest(operation_id="h-4", memory_id="gamma", content="gamma \u00fcber caf\u00e9 alpha", metadata={
+        "wing": "a", "room": "one", "agent": "tester", "filed_at": "2026-01-04T00:00:00Z"},
+        embedding_model_version="embed-v1", preprocessing_version="prep-v1"),
+    SubmitRequest(operation_id="h-5", memory_id="beta", content="", tombstone=True, expected_revision=1),
+    SubmitRequest(operation_id="h-6", memory_id="delta", content="second alpha text", metadata={
+        "wing": "b", "room": "two"}),
+)
+
+_LIST_FILTERS = (
+    {}, {"wing": "a"}, {"room": "one"}, {"source_file": "a.md"}, {"wing": "b", "room": "two"},
+    {"content_digest": content_hash("second alpha text")}, {"agent": "tester"},
+    {"agent": "tester", "diary_order": True}, {"diary_order": True, "limit": 2},
+    {"since": datetime(2026, 1, 2, tzinfo=timezone.utc)},
+    {"before": datetime(2026, 1, 3, tzinfo=timezone.utc), "limit": 1},
+    {"limit": 1, "offset": 1}, {"limit": 2}, {"wing": "a", "limit": 1, "offset": 5},
+)
+
+
+def test_head_reads_over_revisions_and_tombstones_match_the_in_memory_contract(database):
+    store, _connect = database
+    fake = InMemoryPostgres()
+    for request in _HEAD_WRITES:
+        store.submit(request)
+        fake.submit(request)
+    ids = ["alpha", "beta", "gamma", "delta", "missing"]
+    assert [_record_view(r) for r in store.current_records()] == [_record_view(r) for r in fake.current_records()]
+    assert [_record_view(r) for r in store.current_records(watermark=3)] == [
+        _record_view(r) for r in fake.current_records(watermark=3)]
+    assert {k: _record_view(v) for k, v in store.get_memories(ids).items()} == {
+        k: _record_view(v) for k, v in fake.get_memories(ids).items()}
+    assert _record_view(store.get_memory("alpha", revision=1)) == _record_view(fake.get_memory("alpha", revision=1))
+    assert _record_view(store.get_memory("beta")) == _record_view(fake.get_memory("beta"))
+    assert store.compatibility_summary() == fake.compatibility_summary()
+    assert store.compatibility_rooms() == fake.compatibility_rooms()
+    assert store.compatibility_rooms("a") == fake.compatibility_rooms("a")
+    for filters in _LIST_FILTERS:
+        actual, actual_count = store.compatibility_list_records(**filters)
+        expected, expected_count = fake.compatibility_list_records(**filters)
+        assert actual_count == expected_count, filters
+        assert [_record_view(r) for r in actual] == [_record_view(r) for r in expected], filters
+    digest = content_hash("second alpha text")
+    assert _record_view(store.compatibility_find_content_hash(digest)) == _record_view(
+        fake.compatibility_find_content_hash(digest))
+    assert store.compatibility_find_content_hash(content_hash("")) is None
+    assert [(h.memory_id, h.revision) for h in store.search_canonical("")] == [
+        (h.memory_id, h.revision) for h in fake.search_canonical("")]
+    for query in ("alpha", "harbor", "\u00fcber"):
+        assert {h.memory_id for h in store.search_canonical(query)} == {h.memory_id for h in fake.search_canonical(query)}
+
+
+_LEGACY_SEARCH = (
+    "SELECT memory_id, revision, content, metadata_json, canonical_sequence, "
+    "ts_rank_cd(search_vector, plainto_tsquery('simple', %s)) AS score FROM memory_current "
+    "WHERE NOT tombstone AND search_vector @@ plainto_tsquery('simple', %s) "
+    "ORDER BY score DESC, canonical_sequence DESC LIMIT %s"
+)
+_SEARCH_QUERIES = ("lantern", "harbor lantern", "harbor", "\u00fcber caf\u00e9", "", "missing")
+
+
+def _legacy_write(connect, request, revision, sequence):
+    """Write one revision and head exactly as the pre-009 submit path did."""
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO operations (
+                operation_id, principal, producer, operation_type, target_memory_id,
+                payload_hash, payload_json, payload_bytes, canonical_sequence, state
+            ) VALUES (%s, 'local', 'legacy', %s, %s, %s, '{}', 10, %s, 'accepted')
+            """,
+            (request.operation_id, request.operation_type, request.memory_id, "a" * 64, sequence),
+        )
+        values = (
+            request.memory_id, revision, None if revision == 1 else revision - 1, request.operation_id,
+            request.content, json.dumps(dict(request.metadata)), content_hash(request.content),
+            request.tombstone, sequence, request.extractor_version,
+            request.embedding_model_version, request.preprocessing_version,
+        )
+        conn.execute(
+            """
+            INSERT INTO memory_revisions (
+                memory_id, revision, parent_revision, operation_id, content, metadata_json,
+                content_hash, tombstone, canonical_sequence, extractor_version,
+                embedding_model_version, preprocessing_version
+            ) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s)
+            """,
+            values,
+        )
+        conn.execute(
+            """
+            INSERT INTO memory_current (
+                memory_id, revision, parent_revision, operation_id, content, metadata_json,
+                content_hash, tombstone, canonical_sequence, created_at, extractor_version,
+                embedding_model_version, preprocessing_version
+            ) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, now(), %s, %s, %s)
+            ON CONFLICT (memory_id) DO UPDATE SET
+                revision = EXCLUDED.revision, parent_revision = EXCLUDED.parent_revision,
+                operation_id = EXCLUDED.operation_id, content = EXCLUDED.content,
+                metadata_json = EXCLUDED.metadata_json, content_hash = EXCLUDED.content_hash,
+                tombstone = EXCLUDED.tombstone, canonical_sequence = EXCLUDED.canonical_sequence,
+                created_at = EXCLUDED.created_at, extractor_version = EXCLUDED.extractor_version,
+                embedding_model_version = EXCLUDED.embedding_model_version,
+                preprocessing_version = EXCLUDED.preprocessing_version
+            """,
+            values,
+        )
+
+
+def _populate_legacy(connect):
+    writes = (
+        SubmitRequest(operation_id="l-1", memory_id="m-alpha", content="Alpha lantern harbor", metadata={
+            "wing": "a", "room": "one", "source_file": "a.md", "filed_at": "2026-01-01T00:00:00Z"}),
+        SubmitRequest(operation_id="l-2", memory_id="m-beta", content="Beta harbor lights", metadata={
+            "wing": "b", "room": "one", "hall": "h", "agent": "Tester", "filed_at": "2026-01-02T00:00:00Z"}),
+        SubmitRequest(operation_id="l-3", memory_id="m-alpha", content="Alpha lantern lantern harbor revised", metadata={
+            "wing": "a", "room": "two", "source_file": "a.md", "filed_at": "2026-01-03T00:00:00Z"}),
+        SubmitRequest(operation_id="l-4", memory_id="m-gamma", content="Gamma lantern \u00fcber caf\u00e9 \u6f22\u5b57", metadata={
+            "wing": "a", "room": "one", "agent": "tester"},
+            embedding_model_version="embed-v1", preprocessing_version="prep-v1"),
+        SubmitRequest(operation_id="l-5", memory_id="m-beta", content="", tombstone=True),
+        SubmitRequest(operation_id="l-6", memory_id="m-delta", content="harbor harbor harbor lantern", metadata={
+            "wing": "b", "room": "two"}),
+        SubmitRequest(operation_id="l-7", memory_id="m-eps", content="Alpha lantern lantern harbor revised", metadata={
+            "wing": "c"}),
+    )
+    revisions: dict[str, int] = {}
+    for sequence, request in enumerate(writes, start=1):
+        revisions[request.memory_id] = revisions.get(request.memory_id, 0) + 1
+        _legacy_write(connect, request, revisions[request.memory_id], sequence)
+    with connect() as conn:
+        conn.execute("SELECT setval('memory_commit_seq', %s)", (len(writes),))
+
+
+def _read_snapshot(store):
+    ids = ["m-alpha", "m-beta", "m-gamma", "m-delta", "m-eps", "missing"]
+    fingerprint = store.recovery_fingerprint()
+    fingerprint.pop("migration_versions")
+    return {
+        "current": store.current_records(),
+        "as_of": store.current_records(watermark=4),
+        "get": [store.get_memory(memory_id) for memory_id in ids[:-1]],
+        "get_revision": store.get_memory("m-alpha", revision=1),
+        "get_many": store.get_memories(ids),
+        "summary": store.compatibility_summary(),
+        "rooms": (store.compatibility_rooms(), store.compatibility_rooms("a")),
+        "lists": [store.compatibility_list_records(**filters) for filters in _LIST_FILTERS],
+        "graph": sorted(store.compatibility_graph_counts(), key=repr),
+        "hash": store.compatibility_find_content_hash(content_hash("Alpha lantern lantern harbor revised")),
+        "search": [store.search_canonical(query) for query in _SEARCH_QUERIES],
+        "fingerprint": fingerprint,
+    }
+
+
+def test_migration_009_preserves_heads_vectors_and_reads(pre_pointer_database):
+    store, connect = pre_pointer_database
+    _populate_legacy(connect)
+    with connect() as conn:
+        legacy_search = [
+            conn.execute(_LEGACY_SEARCH, (query, query, 10)).fetchall() for query in _SEARCH_QUERIES if query
+        ]
+        vectors = conn.execute("SELECT memory_id, search_vector::text FROM memory_current ORDER BY memory_id").fetchall()
+        revisions = conn.execute("SELECT * FROM memory_revisions ORDER BY memory_id, revision").fetchall()
+        # The pre-009 reads were these same queries against the full head table.
+        conn.execute("CREATE VIEW memory_current_full AS SELECT * FROM memory_current")
+    before = _read_snapshot(store)
+    with connect() as conn:
+        conn.execute("DROP VIEW memory_current_full")
+    assert len(before["current"]) == 5 and all(legacy_search[:4])
+    assert [hit.memory_id for hit in before["search"][0]] == [row[0] for row in legacy_search[0]]
+
+    store.apply_migrations()
+
+    assert _read_snapshot(store) == before
+    assert [
+        [(h.memory_id, h.revision, h.content, dict(h.metadata), h.canonical_sequence, h.score) for h in hits]
+        for hits in (store.search_canonical(query) for query in _SEARCH_QUERIES if query)
+    ] == [
+        [(row[0], row[1], row[2], row[3], row[4], float(row[5])) for row in rows] for rows in legacy_search
+    ]
+    with connect() as conn:
+        assert conn.execute(
+            "SELECT memory_id, search_vector::text FROM memory_current ORDER BY memory_id"
+        ).fetchall() == vectors
+        assert conn.execute("SELECT * FROM memory_revisions ORDER BY memory_id, revision").fetchall() == revisions
+        columns = conn.execute(
+            """
+            SELECT column_name, is_generated FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'memory_current'
+            ORDER BY ordinal_position
+            """
+        ).fetchall()
+        indexes = {row[0] for row in conn.execute(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'memory_current'"
+        ).fetchall()}
+        constraints = {row[0] for row in conn.execute(
+            "SELECT conname FROM pg_constraint WHERE conrelid = 'memory_current'::regclass AND contype IN ('p', 'u', 'f')"
+        ).fetchall()}
+    assert columns == [
+        ("memory_id", "NEVER"), ("revision", "NEVER"), ("content_hash", "NEVER"),
+        ("tombstone", "NEVER"), ("canonical_sequence", "NEVER"), ("search_vector", "NEVER"),
+    ]
+    assert indexes == {
+        "memory_current_pkey", "memory_current_search_idx", "memory_current_sequence_idx",
+        "memory_current_content_hash_idx",
+    }
+    assert constraints == {"memory_current_pkey", "memory_current_revision_fkey"}
+    assert "009_memory_current_pointer.sql" in store.recovery_fingerprint()["migration_versions"]
+
+    updated = store.submit(SubmitRequest(
+        operation_id="post-009", memory_id="m-gamma", content="Gamma beacon", expected_revision=1,
+    ))
+    assert updated.revision == 2
+    with connect() as conn:
+        head, expected = _head_and_revision(conn, "m-gamma", 2)
+    assert head == expected
+    assert [hit.memory_id for hit in store.search_canonical("beacon")] == ["m-gamma"]
+    assert "m-gamma" not in {hit.memory_id for hit in store.search_canonical("lantern")}
+
+
+def test_migration_009_refuses_to_drop_a_head_that_differs_from_its_revision(pre_pointer_database):
+    import psycopg
+
+    store, connect = pre_pointer_database
+    _populate_legacy(connect)
+    with connect() as conn:
+        conn.execute("UPDATE memory_current SET content = 'diverged' WHERE memory_id = 'm-delta'")
+    with pytest.raises(psycopg.errors.RaiseException, match="1 head rows"):
+        store.apply_migrations()
+    with connect() as conn:
+        applied = {row[0] for row in conn.execute("SELECT version FROM schema_migrations").fetchall()}
+        content, = conn.execute("SELECT content FROM memory_current WHERE memory_id = 'm-delta'").fetchone()
+    assert "009_memory_current_pointer.sql" not in applied
+    assert content == "diverged"

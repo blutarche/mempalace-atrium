@@ -256,6 +256,12 @@ class PostgresStore:
                                 raise QueueFull("projection outbox age limit reached")
 
                         target_memory_id = request.memory_id or f"memory-{request.operation_id}"
+                        # FOR UPDATE cannot lock a head that does not exist yet;
+                        # this also serializes first writes of the same memory.
+                        cur.execute(
+                            "SELECT pg_advisory_xact_lock(hashtextextended('memory:' || %s::text, 0))",
+                            (target_memory_id,),
+                        )
                         cur.execute(
                             "SELECT revision FROM memory_current WHERE memory_id = %s FOR UPDATE",
                             (target_memory_id,),
@@ -354,42 +360,16 @@ class PostgresStore:
                                 """,
                                 record_values,
                             )
+                            # The memory_current trigger copies sequence, tombstone,
+                            # content hash, and search vector from the revision.
                             cur.execute(
                                 """
-                                INSERT INTO memory_current (
-                                    memory_id, revision, parent_revision, operation_id,
-                                    content, metadata_json, content_hash, tombstone,
-                                    canonical_sequence, created_at, extractor_version,
-                                    embedding_model_version, preprocessing_version
-                                ) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, now(), %s, %s, %s)
+                                INSERT INTO memory_current (memory_id, revision)
+                                VALUES (%s, %s)
                                 ON CONFLICT (memory_id) DO UPDATE SET
-                                    revision = EXCLUDED.revision,
-                                    parent_revision = EXCLUDED.parent_revision,
-                                    operation_id = EXCLUDED.operation_id,
-                                    content = EXCLUDED.content,
-                                    metadata_json = EXCLUDED.metadata_json,
-                                    content_hash = EXCLUDED.content_hash,
-                                    tombstone = EXCLUDED.tombstone,
-                                    canonical_sequence = EXCLUDED.canonical_sequence,
-                                    created_at = EXCLUDED.created_at,
-                                    extractor_version = EXCLUDED.extractor_version,
-                                    embedding_model_version = EXCLUDED.embedding_model_version,
-                                    preprocessing_version = EXCLUDED.preprocessing_version
+                                    revision = EXCLUDED.revision
                                 """,
-                                (
-                                    target_memory_id,
-                                    revision,
-                                    parent_revision,
-                                    request.operation_id,
-                                    request.content,
-                                    json.dumps(dict(request.metadata)),
-                                    content_hash(request.content),
-                                    request.tombstone,
-                                    sequence,
-                                    request.extractor_version,
-                                    request.embedding_model_version,
-                                    request.preprocessing_version,
-                                ),
+                                (target_memory_id, revision),
                             )
                             cur.execute(
                                 "INSERT INTO projection_outbox(operation_id, state, payload_bytes) VALUES (%s, 'pending', %s)",
@@ -476,7 +456,7 @@ class PostgresStore:
             with conn:
                 with conn.cursor() as cur:
                     if revision is None:
-                        query = "SELECT memory_id, revision, parent_revision, content, metadata_json, content_hash, tombstone, operation_id, canonical_sequence, EXTRACT(EPOCH FROM created_at), extractor_version, embedding_model_version, preprocessing_version FROM memory_current WHERE memory_id = %s"
+                        query = "SELECT memory_id, revision, parent_revision, content, metadata_json, content_hash, tombstone, operation_id, canonical_sequence, EXTRACT(EPOCH FROM created_at), extractor_version, embedding_model_version, preprocessing_version FROM memory_current_full WHERE memory_id = %s"
                         args = (memory_id,)
                     else:
                         query = "SELECT memory_id, revision, parent_revision, content, metadata_json, content_hash, tombstone, operation_id, canonical_sequence, EXTRACT(EPOCH FROM created_at), extractor_version, embedding_model_version, preprocessing_version FROM memory_revisions WHERE memory_id = %s AND revision = %s"
@@ -502,7 +482,7 @@ class PostgresStore:
                                content_hash, tombstone, operation_id, canonical_sequence,
                                EXTRACT(EPOCH FROM created_at), extractor_version,
                                embedding_model_version, preprocessing_version
-                        FROM memory_current WHERE memory_id = ANY(%s)
+                        FROM memory_current_full WHERE memory_id = ANY(%s)
                         """,
                         (list(dict.fromkeys(memory_ids)),),
                     )
@@ -517,7 +497,7 @@ class PostgresStore:
                 with conn.cursor() as cur:
                     if watermark is None:
                         cur.execute(
-                            "SELECT memory_id, revision, parent_revision, content, metadata_json, content_hash, tombstone, operation_id, canonical_sequence, EXTRACT(EPOCH FROM created_at), extractor_version, embedding_model_version, preprocessing_version FROM memory_current ORDER BY canonical_sequence, memory_id"
+                            "SELECT memory_id, revision, parent_revision, content, metadata_json, content_hash, tombstone, operation_id, canonical_sequence, EXTRACT(EPOCH FROM created_at), extractor_version, embedding_model_version, preprocessing_version FROM memory_current_full ORDER BY canonical_sequence, memory_id"
                         )
                     else:
                         cur.execute(
@@ -559,7 +539,7 @@ class PostgresStore:
                         """
                         SELECT metadata_json->'wing', metadata_json->'room',
                                COUNT(*)
-                        FROM memory_current
+                        FROM memory_current_full
                         WHERE NOT tombstone
                         GROUP BY 1, 2
                         ORDER BY 1, 2
@@ -594,7 +574,7 @@ class PostgresStore:
                     cur.execute(
                         f"""
                         SELECT metadata_json->'room', COUNT(*)
-                        FROM memory_current
+                        FROM memory_current_full
                         WHERE {where}
                         GROUP BY 1 ORDER BY 1
                         """,
@@ -646,7 +626,7 @@ class PostgresStore:
                                    COALESCE(metadata_json->'filed_at', '\"\"'::jsonb),
                                    COALESCE(metadata_json->'agent', '\"\"'::jsonb),
                                    canonical_sequence
-                            FROM memory_current WHERE {where}
+                            FROM memory_current_full WHERE {where}
                             ORDER BY canonical_sequence, memory_id
                         """, tuple(args))
                         matches = [row for row in cur.fetchall()
@@ -660,14 +640,14 @@ class PostgresStore:
                         if not ids:
                             return [], total
                         cur.execute(f"""
-                            SELECT {columns} FROM memory_current
+                            SELECT {columns} FROM memory_current_full
                             WHERE memory_id = ANY(%s)
                             ORDER BY array_position(%s::text[], memory_id)
                         """, (ids, ids))
                         return [_memory_record(row) for row in cur.fetchall()], total
-                    cur.execute(f"SELECT COUNT(*) FROM memory_current WHERE {where}", tuple(args))
+                    cur.execute(f"SELECT COUNT(*) FROM memory_current_full WHERE {where}", tuple(args))
                     total = int(cur.fetchone()[0])
-                    query = f"SELECT {columns} FROM memory_current WHERE {where} ORDER BY canonical_sequence DESC, memory_id DESC"
+                    query = f"SELECT {columns} FROM memory_current_full WHERE {where} ORDER BY canonical_sequence DESC, memory_id DESC"
                     query_args = list(args)
                     if limit is not None:
                         query += " LIMIT %s OFFSET %s"
@@ -686,7 +666,7 @@ class PostgresStore:
                     cur.execute("""
                         SELECT metadata_json->'wing', metadata_json->'room',
                                metadata_json->'hall', COUNT(*)
-                        FROM memory_current WHERE NOT tombstone
+                        FROM memory_current_full WHERE NOT tombstone
                         GROUP BY 1, 2, 3
                     """)
                     return [(wing, room, hall, int(count)) for wing, room, hall, count in cur.fetchall()]
@@ -704,7 +684,7 @@ class PostgresStore:
                                content_hash, tombstone, operation_id, canonical_sequence,
                                EXTRACT(EPOCH FROM created_at), extractor_version,
                                embedding_model_version, preprocessing_version
-                        FROM memory_current
+                        FROM memory_current_full
                         WHERE NOT tombstone AND content_hash = %s
                         ORDER BY canonical_sequence, memory_id
                         LIMIT 1
@@ -827,12 +807,12 @@ class PostgresStore:
                 with conn.cursor() as cur:
                     if not query.strip():
                         cur.execute(
-                            "SELECT memory_id, revision, content, metadata_json, canonical_sequence FROM memory_current WHERE NOT tombstone ORDER BY canonical_sequence DESC LIMIT %s",
+                            "SELECT memory_id, revision, content, metadata_json, canonical_sequence FROM memory_current_full WHERE NOT tombstone ORDER BY canonical_sequence DESC LIMIT %s",
                             (bounded_limit,),
                         )
                     else:
                         cur.execute(
-                            "SELECT memory_id, revision, content, metadata_json, canonical_sequence, ts_rank_cd(search_vector, plainto_tsquery('simple', %s)) AS score FROM memory_current WHERE NOT tombstone AND search_vector @@ plainto_tsquery('simple', %s) ORDER BY score DESC, canonical_sequence DESC LIMIT %s",
+                            "SELECT memory_id, revision, content, metadata_json, canonical_sequence, ts_rank_cd(search_vector, plainto_tsquery('simple', %s)) AS score FROM memory_current_full WHERE NOT tombstone AND search_vector @@ plainto_tsquery('simple', %s) ORDER BY score DESC, canonical_sequence DESC LIMIT %s",
                             (query, query, bounded_limit),
                         )
                     rows = cur.fetchall()
@@ -875,7 +855,7 @@ class PostgresStore:
                         SELECT COUNT(*),
                                COUNT(*) FILTER (WHERE NOT tombstone),
                                COUNT(*) FILTER (WHERE tombstone)
-                        FROM memory_current
+                        FROM memory_current_full
                         """
                     )
                     current_total, current_active, current_tombstones = cur.fetchone()
