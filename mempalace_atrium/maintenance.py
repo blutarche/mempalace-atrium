@@ -7,18 +7,27 @@ import json
 import sys
 from typing import Any
 
+from .postgres import proven_accepted_import_sql
+
 
 _PAYLOAD_BATCH_SIZE = 500
 _GENERATION_BATCH_SIZE = 100
+_DISPOSITION_BATCH_SIZE = 500
+_COMPACT_TABLES = ("operations", "index_generations", "migration_dispositions")
+_DISPOSITION_RECORD_ELIGIBLE = (
+    "md.record_json <> '{}'::jsonb AND " + proven_accepted_import_sql("md")
+)
 
 
 def _relation_bytes(conn: Any) -> dict[str, int]:
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT pg_total_relation_size('operations'), pg_total_relation_size('index_generations')"
+            "SELECT pg_total_relation_size('operations'), pg_total_relation_size('index_generations'),"
+            " pg_total_relation_size('migration_dispositions')"
         )
         row = cur.fetchone()
-    return {"operations": int(row[0]), "index_generations": int(row[1])}
+    return {"operations": int(row[0]), "index_generations": int(row[1]),
+            "migration_dispositions": int(row[2])}
 
 
 def _eligible_payload_count(conn: Any) -> int:
@@ -32,6 +41,14 @@ def _eligible_payload_count(conn: Any) -> int:
                   SELECT 1 FROM memory_revisions r WHERE r.operation_id = o.operation_id
               )
             """
+        )
+        return int(cur.fetchone()[0])
+
+
+def _eligible_disposition_record_count(conn: Any) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT count(*) FROM migration_dispositions md WHERE {_DISPOSITION_RECORD_ELIGIBLE}"
         )
         return int(cur.fetchone()[0])
 
@@ -93,6 +110,36 @@ def _clear_payload_batches(conn: Any) -> int:
             return total
 
 
+def _clear_disposition_record_batches(conn: Any) -> int:
+    total = 0
+    while True:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    WITH batch AS (
+                        SELECT md.export_sha256, md.source_row_id
+                        FROM migration_dispositions md
+                        WHERE {_DISPOSITION_RECORD_ELIGIBLE}
+                        ORDER BY md.export_sha256, md.source_row_id
+                        FOR UPDATE OF md SKIP LOCKED
+                        LIMIT %s
+                    )
+                    UPDATE migration_dispositions md
+                    SET record_json = '{{}}'::jsonb
+                    FROM batch
+                    WHERE md.export_sha256 = batch.export_sha256
+                      AND md.source_row_id = batch.source_row_id
+                    RETURNING md.source_row_id
+                    """,
+                    (_DISPOSITION_BATCH_SIZE,),
+                )
+                count = len(cur.fetchall())
+        total += count
+        if count < _DISPOSITION_BATCH_SIZE:
+            return total
+
+
 def _prune_generation_batches(conn: Any) -> list[dict[str, str | None]]:
     artifacts = []
     while True:
@@ -140,7 +187,7 @@ def _prune_generation_batches(conn: Any) -> list[dict[str, str | None]]:
 
 
 def run_maintenance(dsn: str, *, apply: bool = False, compact: bool = False) -> dict[str, Any]:
-    """Report cleanup candidates, optionally clear duplicate payloads and prune generations."""
+    """Report cleanup candidates; optionally clear duplicate copies and prune generations."""
     if compact and not apply:
         raise ValueError("--compact requires --apply")
 
@@ -151,21 +198,24 @@ def run_maintenance(dsn: str, *, apply: bool = False, compact: bool = False) -> 
         conn.execute("SET lock_timeout = '5s'")
         before = _relation_bytes(conn)
         payload_candidates = _eligible_payload_count(conn)
+        disposition_candidates = _eligible_disposition_record_count(conn)
         generation_candidates = _eligible_generation_count(conn)
         conn.commit()
 
         cleared = 0
+        cleared_dispositions = 0
         pruned = []
         if apply:
             cleared = _clear_payload_batches(conn)
+            cleared_dispositions = _clear_disposition_record_batches(conn)
             pruned = _prune_generation_batches(conn)
 
         if compact:
             conn.commit()
             conn.autocommit = True
             with conn.cursor() as cur:
-                cur.execute("VACUUM (FULL, ANALYZE) operations")
-                cur.execute("VACUUM (FULL, ANALYZE) index_generations")
+                for table in _COMPACT_TABLES:
+                    cur.execute(f"VACUUM (FULL, ANALYZE) {table}")
             conn.autocommit = False
 
         after = _relation_bytes(conn)
@@ -174,8 +224,10 @@ def run_maintenance(dsn: str, *, apply: bool = False, compact: bool = False) -> 
             "applied": apply,
             "compacted": compact,
             "eligible_payload_rows": payload_candidates,
+            "eligible_disposition_records": disposition_candidates,
             "eligible_generations": generation_candidates,
             "cleared_payload_rows": cleared,
+            "cleared_disposition_records": cleared_dispositions,
             "pruned_generations": len(pruned),
             "pruned_qdrant_artifacts": pruned,
             "relation_bytes_before": before,

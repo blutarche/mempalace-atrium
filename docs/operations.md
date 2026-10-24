@@ -35,11 +35,11 @@ On a disposable database, inspect cleanup candidates and table sizes with:
 python -m mempalace_atrium.maintenance --dsn "$ATRIUM_TEST_PG_DSN"
 ```
 
-The default command reports counts and bytes without changing stored data. Add `--apply` to clear unused request copies from `operations` and prune eligible superseded generation manifests. Cleanup preserves canonical records, all revisions, operation hashes, receipts, and migration evidence. It retains the latest promoted superseded checkpoint and every checkpoint referenced by a Qdrant cursor. The payload column remains compatible with older writers.
+The default command reports counts and bytes without changing stored data. Add `--apply` to clear unused request copies from `operations`, clear the import record copy of accepted migration dispositions whose import revision exists, and prune eligible superseded generation manifests. Cleanup preserves canonical records, all revisions, operation hashes, receipts, and each migration disposition with its reasons and evidence; quarantined and review rows keep their record copy. It retains the latest promoted superseded checkpoint and every checkpoint referenced by a Qdrant cursor. The payload column remains compatible with older writers.
 
 Cleanup commits in batches and can be repeated after an interruption. Each lock wait stops after five seconds. `--apply` makes payloads smaller in future dumps, but does not immediately reclaim PostgreSQL table space.
 
-To reclaim table space, add `--apply --compact`. Compaction uses `VACUUM FULL` on `operations` and `index_generations`: it blocks access to each table and requires temporary space for a rewritten copy. Run it only in a maintenance window with enough free disk space.
+To reclaim table space, add `--apply --compact`. Compaction uses `VACUUM FULL` on `operations`, `index_generations`, and `migration_dispositions`: it blocks access to each table and requires temporary space for a rewritten copy. Run it only in a maintenance window with enough free disk space.
 
 This command does not delete Qdrant collections or snapshots. The JSON report includes the names associated with pruned generations. Preserve that report if you need those names later. Backup scheduling and retention are unchanged.
 

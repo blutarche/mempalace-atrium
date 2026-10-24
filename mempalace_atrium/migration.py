@@ -286,11 +286,20 @@ def load_export(directory: str | Path) -> tuple[dict[str, Any], list[dict[str, A
     return manifest, records
 
 
-def _operation_id(manifest: Mapping[str, Any], record: Mapping[str, Any]) -> str:
-    material = "|".join(
-        [str(manifest["source_sha256"]), str(record.get("source_row_id")), str(record.get("memory_id"))]
-    )
+def import_operation_id(export_sha256: Any, source_row_id: Any, memory_id: Any) -> str:
+    """Return the deterministic operation ID that imports one export row.
+
+    `postgres.proven_accepted_import_sql` derives the same value in SQL from
+    the columns stored in `migration_dispositions`.
+    """
+    material = "|".join([str(export_sha256), str(source_row_id), str(memory_id)])
     return "chroma-import-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:40]
+
+
+def _operation_id(manifest: Mapping[str, Any], record: Mapping[str, Any]) -> str:
+    return import_operation_id(
+        manifest["source_sha256"], record.get("source_row_id"), record.get("memory_id")
+    )
 
 
 def _migration_queue_limits(store: Any, records: Sequence[Mapping[str, Any]]) -> QueueLimits | None:

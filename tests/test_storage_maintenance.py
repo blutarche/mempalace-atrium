@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -8,13 +9,23 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 
 import pytest
 psycopg = pytest.importorskip("psycopg")
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from mempalace_atrium.hashing import canonical_json, content_hash
 from mempalace_atrium.maintenance import run_maintenance
 from mempalace_atrium.errors import OperationConflict
+from mempalace_atrium.migration import (
+    FORMAT,
+    SCHEMA_VERSION,
+    import_export,
+    import_operation_id,
+    migration_disposition_report,
+    parity_report,
+)
 from mempalace_atrium.models import SubmitRequest
 from mempalace_atrium.postgres import PostgresStore
 
@@ -70,6 +81,102 @@ def _insert_operation(conn, operation_id: str, payload: dict, *, sequence: int) 
         """,
         (f"memory-{operation_id}", operation_id, "b" * 64, sequence),
     )
+
+
+_OTHER_EXPORT = "e" * 64
+_DISPOSITION_COLUMNS = (
+    "export_sha256, source_row_id, report_sha256, policy_version, memory_id, "
+    "disposition, reasons_json, evidence_json, record_json"
+)
+
+
+def _write_export(root: Path, records: list[dict]) -> tuple[Path, Path, str]:
+    """Write a sealed export and its matching disposition report."""
+    export_dir = root / "export"
+    export_dir.mkdir()
+    lines = "".join(canonical_json(record) + "\n" for record in records).encode("utf-8")
+    (export_dir / "records.jsonl").write_bytes(lines)
+    source_sha256 = hashlib.sha256(b"synthetic chroma source " + root.name.encode()).hexdigest()
+    manifest = {
+        "format": FORMAT,
+        "schema_version": SCHEMA_VERSION,
+        "source_sha256": source_sha256,
+        "source_size": 1,
+        "collection_name": None,
+        "record_count": len(records),
+        "records_filename": "records.jsonl",
+        "records_sha256": hashlib.sha256(lines).hexdigest(),
+        "records_size": len(lines),
+        "discrepancies": [],
+    }
+    (export_dir / "manifest.json").write_text(canonical_json(manifest) + "\n", encoding="utf-8")
+    report_path = root / "disposition.json"
+    report_path.write_text(canonical_json(migration_disposition_report(export_dir)) + "\n", encoding="utf-8")
+    return export_dir, report_path, source_sha256
+
+
+def _export_record(source_row_id: str, memory_id: str | None, content: str, *, stored_hash: str | None = None) -> dict:
+    return {
+        "source_row_id": source_row_id,
+        "memory_id": memory_id,
+        "content": content,
+        "metadata": {"wing": "migration", "room": source_row_id},
+        "source_sequence": int(source_row_id),
+        "created_at": 1000.0,
+        "content_hash": stored_hash or content_hash(content),
+        "source_content_hash": None,
+        "tombstone": False,
+    }
+
+
+_IMPORT_RECORDS = [
+    _export_record("1", "drawer-ascii", "first accepted memory"),
+    _export_record("2", "drawer-\u00e9-\u6f22", "second accepted memory \u00fc"),
+    _export_record("3", "drawer-quarantined", "hash mismatch", stored_hash="0" * 64),
+    _export_record("4", None, "no memory id"),
+]
+
+
+def _insert_import_revision(conn, export_sha256: str, source_row_id: str, memory_id: str, *, sequence: int) -> None:
+    operation_id = import_operation_id(export_sha256, source_row_id, memory_id)
+    conn.execute(
+        """
+        INSERT INTO operations (
+            operation_id, principal, producer, operation_type, target_memory_id,
+            payload_hash, payload_json, payload_bytes, canonical_sequence, state
+        ) VALUES (%s, 'migration', 'chroma-import-v1', 'upsert', %s, %s, '{}', 10, %s, 'visible')
+        """,
+        (operation_id, memory_id, "a" * 64, sequence),
+    )
+    conn.execute(
+        """
+        INSERT INTO memory_revisions (
+            memory_id, revision, operation_id, content, content_hash,
+            extractor_version, canonical_sequence
+        ) VALUES (%s, 1, %s, 'imported content', %s, 'chroma-import-v1', %s)
+        """,
+        (memory_id, operation_id, "b" * 64, sequence),
+    )
+
+
+def _insert_disposition(conn, source_row_id: str, memory_id: str | None, disposition: str, record: dict) -> None:
+    conn.execute(
+        """
+        INSERT INTO migration_dispositions (
+            export_sha256, report_sha256, policy_version, source_row_id, memory_id,
+            disposition, reasons_json, evidence_json, record_json
+        ) VALUES (%s, %s, 2, %s, %s, %s, '["synthetic"]', %s, %s)
+        """,
+        (_OTHER_EXPORT, "f" * 64, source_row_id, memory_id, disposition,
+         json.dumps({"source_row_id": source_row_id}), json.dumps(record)),
+    )
+
+
+def _dispositions(conn) -> dict[tuple[str, str], tuple]:
+    rows = conn.execute(
+        f"SELECT {_DISPOSITION_COLUMNS} FROM migration_dispositions ORDER BY export_sha256, source_row_id"
+    ).fetchall()
+    return {(row[0], row[1]): row for row in rows}
 
 
 class TestStorageMaintenance:
@@ -256,3 +363,94 @@ class TestStorageMaintenance:
         assert report["relation_bytes_after"]["operations"] < report["relation_bytes_before"]["operations"]
         with pytest.raises(ValueError):
             run_maintenance(pg_schema, compact=True)
+
+    def test_disposition_records_clear_only_with_operation_level_import_proof(self, pg_schema, tmp_path):
+        store = PostgresStore(pg_schema)
+        export_dir, report_path, export_sha256 = _write_export(tmp_path, _IMPORT_RECORDS)
+        first = import_export(export_dir, store, disposition_report_path=report_path)
+        assert (first["imported"], first["quarantined"]) == (2, 2)
+        store.submit(SubmitRequest(operation_id="other-writer", memory_id="shared-memory", content="not imported"))
+        with psycopg.connect(pg_schema) as conn:
+            imported = _dispositions(conn)
+            # Nothing was proven when the first import recorded its ledger.
+            assert all(row[8] for row in imported.values())
+            _insert_disposition(conn, "unproven", "shared-memory", "accept", {"copy": "unproven"})
+            _insert_disposition(conn, "raw-proven", "raw-memory", "accept", {"copy": "raw"})
+            _insert_import_revision(conn, _OTHER_EXPORT, "raw-proven", "raw-memory", sequence=100)
+            _insert_disposition(conn, "review", "review-memory", "legacy_source_hash_review_required", {"copy": "review"})
+            _insert_import_revision(conn, _OTHER_EXPORT, "review", "review-memory", sequence=101)
+            _insert_disposition(conn, "quarantined", "quarantine-memory", "quarantine", {"copy": "quarantine"})
+            _insert_import_revision(conn, _OTHER_EXPORT, "quarantined", "quarantine-memory", sequence=102)
+            before = _dispositions(conn)
+
+        proven = {(export_sha256, "1"), (export_sha256, "2"), (_OTHER_EXPORT, "raw-proven")}
+        report = run_maintenance(pg_schema)
+        assert report["eligible_disposition_records"] == 3
+        assert report["cleared_disposition_records"] == 0
+        assert "migration_dispositions" in report["relation_bytes_before"]
+        with psycopg.connect(pg_schema) as conn:
+            assert _dispositions(conn) == before
+
+        applied = run_maintenance(pg_schema, apply=True)
+        assert applied["cleared_disposition_records"] == 3
+        with psycopg.connect(pg_schema) as conn:
+            after = _dispositions(conn)
+        assert set(after) == set(before)
+        for key, row in after.items():
+            assert row[:8] == before[key][:8]
+            assert row[8] == ({} if key in proven else before[key][8])
+        assert after[(export_sha256, "3")][8]["memory_id"] == "drawer-quarantined"
+        assert after[(export_sha256, "4")][8]["memory_id"] is None
+
+        repeated = run_maintenance(pg_schema, apply=True)
+        assert repeated["eligible_disposition_records"] == 0
+        assert repeated["cleared_disposition_records"] == 0
+
+    def test_reimport_does_not_restore_cleared_records_and_parity_holds(self, pg_schema, tmp_path):
+        store = PostgresStore(pg_schema)
+        export_dir, report_path, export_sha256 = _write_export(tmp_path, _IMPORT_RECORDS)
+        import_export(export_dir, store, disposition_report_path=report_path)
+        with psycopg.connect(pg_schema) as conn:
+            first = _dispositions(conn)
+
+        second = import_export(export_dir, store, disposition_report_path=report_path)
+        assert (second["imported"], second["replayed"]) == (0, 2)
+        with psycopg.connect(pg_schema) as conn:
+            reimported = _dispositions(conn)
+        assert reimported[(export_sha256, "1")][8] == {}
+        assert reimported[(export_sha256, "2")][8] == {}
+        assert reimported[(export_sha256, "3")][8] == first[(export_sha256, "3")][8]
+        assert reimported[(export_sha256, "4")][8] == first[(export_sha256, "4")][8]
+        assert all(reimported[key][:8] == first[key][:8] for key in first)
+
+        assert run_maintenance(pg_schema, apply=True)["cleared_disposition_records"] == 0
+        import_export(export_dir, store, disposition_report_path=report_path)
+        with psycopg.connect(pg_schema) as conn:
+            assert _dispositions(conn) == reimported
+
+        parity = parity_report(export_dir, store, disposition_report_path=report_path)
+        assert parity["ok"], parity
+        assert parity["canonical_record_count"] == 2
+        assert store.migration_disposition_count(export_sha256) == len(_IMPORT_RECORDS)
+
+        store.submit(SubmitRequest(operation_id="other-writer", memory_id="drawer-ascii-copy", content="x"))
+        store.record_migration_disposition(
+            export_sha256=_OTHER_EXPORT, report_sha256="f" * 64, policy_version=2,
+            source_row_id="1", memory_id="drawer-ascii-copy", disposition="accept",
+            reasons=[], evidence={}, record={"copy": "unproven"},
+        )
+        assert store.migration_dispositions(_OTHER_EXPORT)[0]["record"] == {"copy": "unproven"}
+
+    def test_compact_shrinks_cleared_disposition_records(self, pg_schema):
+        rng = secrets.SystemRandom()
+        large_value = "".join(rng.choice(string.ascii_letters + string.digits) for _ in range(1_000_000))
+        with psycopg.connect(pg_schema) as conn:
+            for sequence in range(1, 5):
+                row = f"large-{sequence}"
+                _insert_disposition(conn, row, f"memory-{row}", "accept", {"content": large_value})
+                _insert_import_revision(conn, _OTHER_EXPORT, row, f"memory-{row}", sequence=sequence)
+
+        report = run_maintenance(pg_schema, apply=True, compact=True)
+        assert report["cleared_disposition_records"] == 4
+        assert (report["relation_bytes_after"]["migration_dispositions"]
+                < report["relation_bytes_before"]["migration_dispositions"])

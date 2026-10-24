@@ -47,6 +47,55 @@ def _timestamp(value: Any) -> float:
     return float(value)
 
 
+def proven_accepted_import_sql(alias: str) -> str:
+    """SQL predicate: `alias` is an accepted disposition whose import committed.
+
+    Proof is the revision written by the row's deterministic import operation
+    (`migration.import_operation_id`) for the same memory. A revision of that
+    memory written by any other operation is not proof.
+    """
+    return f"""(
+        {alias}.disposition = 'accept'
+        AND EXISTS (
+            SELECT 1 FROM memory_revisions AS import_revision
+            WHERE import_revision.memory_id = {alias}.memory_id
+              AND import_revision.operation_id = 'chroma-import-' || left(encode(sha256(convert_to(
+                  {alias}.export_sha256 || '|' || {alias}.source_row_id || '|' || {alias}.memory_id,
+                  'UTF8')), 'hex'), 40)
+        )
+    )"""
+
+
+# Accepted rows whose import is already proven keep only '{}': the sealed
+# export remains the source for parity, and re-imports must not restore the copy.
+_RECORD_MIGRATION_DISPOSITION_SQL = """
+    INSERT INTO migration_dispositions (
+        export_sha256, report_sha256, policy_version,
+        source_row_id, memory_id, disposition,
+        reasons_json, evidence_json, record_json
+    )
+    SELECT entry.export_sha256, entry.report_sha256, entry.policy_version,
+           entry.source_row_id, entry.memory_id, entry.disposition,
+           entry.reasons_json, entry.evidence_json,
+           CASE WHEN """ + proven_accepted_import_sql("entry") + """
+                THEN '{}'::jsonb ELSE entry.record_json END
+    FROM (VALUES (%s::text, %s::text, %s::integer, %s::text, %s::text, %s::text,
+                  %s::jsonb, %s::jsonb, %s::jsonb))
+        AS entry(export_sha256, report_sha256, policy_version,
+                 source_row_id, memory_id, disposition,
+                 reasons_json, evidence_json, record_json)
+    ON CONFLICT (export_sha256, source_row_id) DO UPDATE SET
+        report_sha256 = EXCLUDED.report_sha256,
+        policy_version = EXCLUDED.policy_version,
+        memory_id = EXCLUDED.memory_id,
+        disposition = EXCLUDED.disposition,
+        reasons_json = EXCLUDED.reasons_json,
+        evidence_json = EXCLUDED.evidence_json,
+        record_json = EXCLUDED.record_json,
+        recorded_at = now()
+"""
+
+
 class PostgresStore:
     """Canonical PostgreSQL implementation.
 
@@ -706,22 +755,7 @@ class PostgresStore:
                 with conn.cursor() as cur:
                     for entry in entries:
                         cur.execute(
-                            """
-                            INSERT INTO migration_dispositions (
-                                export_sha256, report_sha256, policy_version,
-                                source_row_id, memory_id, disposition,
-                                reasons_json, evidence_json, record_json
-                            ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb)
-                            ON CONFLICT (export_sha256, source_row_id) DO UPDATE SET
-                                report_sha256 = EXCLUDED.report_sha256,
-                                policy_version = EXCLUDED.policy_version,
-                                memory_id = EXCLUDED.memory_id,
-                                disposition = EXCLUDED.disposition,
-                                reasons_json = EXCLUDED.reasons_json,
-                                evidence_json = EXCLUDED.evidence_json,
-                                record_json = EXCLUDED.record_json,
-                                recorded_at = now()
-                            """,
+                            _RECORD_MIGRATION_DISPOSITION_SQL,
                             (
                                 entry["export_sha256"],
                                 entry["report_sha256"],

@@ -790,21 +790,39 @@ class InMemoryPostgres:
             ]
         )
 
+    def _import_proven_locked(self, export_sha256: str, source_row_id: str, memory_id: Any) -> bool:
+        from .migration import import_operation_id
+
+        if memory_id is None:
+            return False
+        operation_id = import_operation_id(export_sha256, source_row_id, memory_id)
+        operation = self._operations.get(operation_id)
+        if operation is None or operation.memory_id != memory_id:
+            return False
+        revision = self._revisions.get((operation.memory_id, operation.revision))
+        return revision is not None and revision.operation_id == operation_id
+
     def record_migration_dispositions(self, entries: list[dict[str, Any]]) -> None:
         with self._lock:
             for entry in entries:
                 export_sha256 = str(entry["export_sha256"])
                 source_row_id = str(entry["source_row_id"])
+                disposition = str(entry["disposition"])
+                record = dict(entry.get("record") or {})
+                if disposition == "accept" and self._import_proven_locked(
+                    export_sha256, source_row_id, entry.get("memory_id")
+                ):
+                    record = {}
                 self._migration_dispositions[(export_sha256, source_row_id)] = {
                     "export_sha256": export_sha256,
                     "report_sha256": str(entry["report_sha256"]),
                     "policy_version": int(entry["policy_version"]),
                     "source_row_id": source_row_id,
                     "memory_id": entry.get("memory_id"),
-                    "disposition": str(entry["disposition"]),
+                    "disposition": disposition,
                     "reasons": list(entry.get("reasons") or []),
                     "evidence": dict(entry.get("evidence") or {}),
-                    "record": dict(entry.get("record") or {}),
+                    "record": record,
                 }
 
     def migration_dispositions(self, export_sha256: str) -> list[dict[str, object]]:
