@@ -45,6 +45,10 @@ This command does not delete Qdrant collections or snapshots. The JSON report in
 
 In Qdrant mode, API startup reads the durable serving cursor instead of restoring a local corpus. Search still checks semantic hits against canonical records and uses PostgreSQL full-text search during a Qdrant outage. Status and taxonomy return aggregates; ordinary drawer listings use SQL pagination. Date filters and diary reads select IDs and small metadata fields in Python to preserve ISO parsing, Unicode matching, and ordering, then fetch content for the selected page.
 
+## Worker idle polling on serverless PostgreSQL
+
+Each worker poll connects to PostgreSQL and keeps a serverless compute awake. `--idle-interval-seconds` already backs off after an empty poll. To sleep longer while the outbox is empty, set `--empty-idle-interval-seconds` (not below the idle interval) and give the worker and the service the same wake-file path: `--wake-file` on the worker, `--worker-wake-file` or `MEMPALACE_ATRIUM_WORKER_WAKE_FILE` on the service. The service touches the file after each newly committed write, and the worker polls as soon as its modification time changes. The worker checks the file once a second and holds no database connection while it sleeps. A failed touch is logged and never fails the write; the worker then wakes at its interval. The worker keeps the idle interval when the queue still holds pending or leased items after an empty poll, or when the queue check fails.
+
 ## Troubleshooting checklist
 
 1. Confirm the Compose project and ports are the intended local sandbox.

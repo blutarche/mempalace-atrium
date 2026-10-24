@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -28,6 +29,8 @@ from .models import (
     SubmitResult,
 )
 
+
+logger = logging.getLogger(__name__)
 
 MIGRATION_DIR = Path(__file__).with_name("migrations")
 
@@ -102,6 +105,9 @@ class PostgresStore:
     `connection_factory` is injectable for integration tests.  The default
     path imports psycopg lazily, so installing this package does not imply a
     running cluster.  No SQLite implementation exists in this package.
+
+    `after_commit` runs once after each newly committed canonical write, never
+    for a replay or a rejected submit. A failing callback is logged and ignored.
     """
 
     def __init__(
@@ -111,8 +117,10 @@ class PostgresStore:
         connection_factory: Callable[[], Any] | None = None,
         queue_limits: QueueLimits | None = None,
         quarantine_policy: QuarantinePolicy | None = None,
+        after_commit: Callable[[], None] | None = None,
     ) -> None:
         self.dsn = dsn
+        self.after_commit = after_commit
         self.connection_factory = connection_factory
         self.queue_limits = queue_limits or QueueLimits()
         self.quarantine_policy = quarantine_policy or QuarantinePolicy()
@@ -389,6 +397,8 @@ class PostgresStore:
         finally:
             conn.close()
         assert result is not None
+        if not result.replayed:
+            self._notify_committed()
         if simulate_ambiguous_response:
             from .errors import AmbiguousResponse
 
@@ -396,6 +406,14 @@ class PostgresStore:
                 "canonical commit completed but response delivery was interrupted"
             )
         return result
+
+    def _notify_committed(self) -> None:
+        if self.after_commit is None:
+            return
+        try:
+            self.after_commit()
+        except Exception:
+            logger.warning("after-commit callback failed", exc_info=True)
 
     @staticmethod
     def _revision_for_operation(cur: Any, operation_id: str) -> int:

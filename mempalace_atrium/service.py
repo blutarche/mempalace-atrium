@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import socket
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Mapping
@@ -24,6 +25,19 @@ from .secret_files import read_owner_secret_file
 
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
+
+
+def touch_wake_file(path: str) -> None:
+    """Advance the worker wake file's mtime, creating the file if needed.
+
+    The worker only compares the mtime for inequality, so the value is set
+    explicitly from the ns clock rather than left to the filesystem's coarser
+    implicit timestamp.
+    """
+    with open(path, "a"):
+        pass
+    now = time.time_ns()
+    os.utime(path, ns=(now, now))
 
 
 class AtriumHTTPServer(ThreadingHTTPServer):
@@ -94,9 +108,11 @@ def build_api(
     embedding_device: str = "cpu",
     tenant_id: str = "mempalace-atrium",
     environment: str = "unspecified",
+    worker_wake_file: str | None = None,
 ) -> MemoryAPI:
     """Build the facade using the configured serving backend's watermark."""
-    store = PostgresStore(dsn)
+    after_commit = (lambda: touch_wake_file(worker_wake_file)) if worker_wake_file else None
+    store = PostgresStore(dsn, after_commit=after_commit)
     store.apply_migrations()
     projection = ProjectionManager()
     if not qdrant_url:
@@ -286,6 +302,10 @@ def main(argv: list[str] | None = None) -> int:
         "--embedding-device",
         default=os.environ.get("MEMPALACE_ATRIUM_EMBEDDING_DEVICE", "cpu"),
     )
+    parser.add_argument(
+        "--worker-wake-file",
+        default=os.environ.get("MEMPALACE_ATRIUM_WORKER_WAKE_FILE"),
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
     args = parser.parse_args(argv)
@@ -322,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
         embedding_device=args.embedding_device,
         tenant_id=args.tenant_id,
         environment=args.environment,
+        worker_wake_file=args.worker_wake_file,
     )
     server = make_server(
         api,

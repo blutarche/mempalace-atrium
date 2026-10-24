@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import logging
 import os
 import shutil
 import threading
@@ -15,8 +16,14 @@ from unittest.mock import patch
 import pytest
 
 from mempalace_atrium.api import MemoryAPI
+from mempalace_atrium.errors import (
+    AmbiguousResponse,
+    ExpectedRevisionConflict,
+    OperationConflict,
+    QueueFull,
+)
 from mempalace_atrium.hashing import canonical_json, content_hash
-from mempalace_atrium.models import SearchHit, SubmitRequest
+from mempalace_atrium.models import QueueLimits, SearchHit, SubmitRequest
 from mempalace_atrium.postgres import MIGRATION_DIR, PostgresStore
 from mempalace_atrium.projection import ProjectionManager
 from mempalace_atrium.service import build_api, make_server
@@ -769,3 +776,161 @@ def test_migration_009_refuses_to_drop_a_head_that_differs_from_its_revision(pre
         content, = conn.execute("SELECT content FROM memory_current WHERE memory_id = 'm-delta'").fetchone()
     assert "009_memory_current_pointer.sql" not in applied
     assert content == "diverged"
+
+
+def _watched_store(connect, calls, **kwargs):
+    return PostgresStore(connection_factory=connect, after_commit=lambda: calls.append(1), **kwargs)
+
+
+def test_after_commit_runs_once_after_a_new_submit_is_visible(database):
+    _, connect = database
+    seen = []
+
+    def hook():
+        with connect() as conn:
+            seen.append(
+                conn.execute(
+                    "SELECT count(*) FROM operations WHERE operation_id = 'ac-new'"
+                ).fetchone()[0]
+            )
+
+    store = PostgresStore(connection_factory=connect, after_commit=hook)
+    result = store.submit(SubmitRequest(operation_id="ac-new", content="first write"))
+    assert not result.replayed
+    assert seen == [1]
+
+
+def test_after_commit_does_not_run_on_an_idempotent_replay(database):
+    _, connect = database
+    calls = []
+    store = _watched_store(connect, calls)
+    request = SubmitRequest(operation_id="ac-replay", content="same body")
+    assert not store.submit(request).replayed
+    assert store.submit(request).replayed
+    assert calls == [1]
+
+
+def test_after_commit_does_not_run_on_a_concurrent_replay(database):
+    _, connect = database
+    calls = []
+    request = SubmitRequest(operation_id="ac-race", memory_id="ac-race", content="same body")
+    fast = _watched_store(connect, calls)
+    paused, release = threading.Event(), threading.Event()
+
+    def pause_before_sequence(query):
+        if "nextval('memory_commit_seq')" in query and not paused.is_set():
+            paused.set()
+            assert release.wait(10)
+
+    slow = PostgresStore(
+        connection_factory=lambda: _HookedConnection(connect(), pause_before_sequence),
+        after_commit=lambda: calls.append(1),
+    )
+    results = {}
+    first = threading.Thread(target=lambda: results.update(first=slow.submit(request)))
+    first.start()
+    assert paused.wait(10)
+    second = threading.Thread(target=lambda: results.update(second=fast.submit(request)))
+    second.start()
+    deadline = time.monotonic() + 10
+    while second.is_alive() and time.monotonic() < deadline:
+        with connect() as conn:
+            if conn.execute("SELECT count(*) FROM pg_locks WHERE NOT granted").fetchone()[0]:
+                break
+        time.sleep(0.01)
+    release.set()
+    first.join(10)
+    second.join(10)
+    assert results["second"].replayed and not results["first"].replayed
+    assert calls == [1]
+
+
+def test_after_commit_does_not_run_when_the_submit_is_rejected(database):
+    _, connect = database
+    calls = []
+    store = _watched_store(connect, calls)
+    store.submit(SubmitRequest(operation_id="ac-base", memory_id="ac-memory", content="base"))
+    assert calls == [1]
+
+    with pytest.raises(ExpectedRevisionConflict):
+        store.submit(
+            SubmitRequest(
+                operation_id="ac-stale", memory_id="ac-memory", content="stale", expected_revision=7
+            )
+        )
+    with pytest.raises(OperationConflict):
+        store.submit(SubmitRequest(operation_id="ac-base", content="different body"))
+    with pytest.raises(RuntimeError, match="injected failure"):
+        store.submit(
+            SubmitRequest(operation_id="ac-fail", content="never committed"),
+            simulate_commit_failure=True,
+        )
+    assert calls == [1]
+    with connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM operations WHERE operation_id = 'ac-fail'"
+        ).fetchone()[0] == 0
+
+
+def test_after_commit_does_not_run_when_the_queue_is_full(database):
+    _, connect = database
+    calls = []
+    store = _watched_store(connect, calls, queue_limits=QueueLimits(max_records=1))
+    store.submit(SubmitRequest(operation_id="ac-q1", content="fills the queue"))
+    with pytest.raises(QueueFull):
+        store.submit(SubmitRequest(operation_id="ac-q2", content="rejected"))
+    assert calls == [1]
+
+
+def test_after_commit_runs_for_tombstones_and_each_batch_item(database):
+    _, connect = database
+    calls = []
+    store = _watched_store(connect, calls)
+    api = MemoryAPI(store, ProjectionManager())
+    store.submit(SubmitRequest(operation_id="ac-live", memory_id="ac-gone", content="body"))
+    store.submit(
+        SubmitRequest(operation_id="ac-gone", memory_id="ac-gone", content="", tombstone=True)
+    )
+    assert calls == [1, 1]
+
+    batch = [
+        {"operation_id": "ac-b1", "content": "one"},
+        {"operation_id": "ac-b2", "content": "two"},
+        {"operation_id": "ac-b1", "content": "one"},
+    ]
+    outcome = api.memory_submit_batch(batch)
+    assert (outcome["accepted"], outcome["replayed"]) == (2, 1)
+    assert calls == [1, 1, 1, 1]
+
+
+def test_after_commit_runs_when_the_response_is_lost_after_the_commit(database):
+    _, connect = database
+    calls = []
+    store = _watched_store(connect, calls)
+    with pytest.raises(AmbiguousResponse):
+        store.submit(
+            SubmitRequest(operation_id="ac-ambiguous", content="committed"),
+            simulate_ambiguous_response=True,
+        )
+    assert calls == [1]
+
+
+def test_a_failing_after_commit_never_changes_the_submit_result(database, caplog):
+    _, connect = database
+
+    def broken():
+        raise OSError("wake file directory is missing")
+
+    store = PostgresStore(connection_factory=connect, after_commit=broken)
+    with caplog.at_level(logging.WARNING, logger="mempalace_atrium.postgres"):
+        result = store.submit(SubmitRequest(operation_id="ac-broken", content="still committed"))
+    assert (result.state, result.replayed) == ("accepted", False)
+    assert store.get_memory(result.memory_id).content == "still committed"
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "still committed" not in warnings[0].getMessage()
+
+
+def test_a_store_without_after_commit_submits_as_before(database):
+    store, _ = database
+    assert store.submit(SubmitRequest(operation_id="ac-none", content="plain")).state == "accepted"

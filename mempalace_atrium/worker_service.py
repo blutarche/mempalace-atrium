@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import time
 from collections.abc import Callable
@@ -77,6 +78,28 @@ def _sleep_unless_stopped(seconds: float, stopped: Callable[[], bool]) -> None:
         remaining -= slice_seconds
 
 
+def _wake_mtime(path: str) -> int | None:
+    """Wake-file modification time in ns, or None while it is missing or unreadable."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _queue_is_empty(
+    store: PostgresStore,
+    idle_interval_seconds: float,
+    empty_idle_interval_seconds: float | None,
+) -> bool:
+    """Whether the longer empty-queue sleep applies; any doubt keeps the idle interval."""
+    if empty_idle_interval_seconds is None or empty_idle_interval_seconds <= idle_interval_seconds:
+        return False
+    try:
+        return store.queue_depth().count == 0
+    except Exception:
+        return False
+
+
 def run_worker(
     dsn: str,
     *,
@@ -92,6 +115,8 @@ def run_worker(
     collection_prefix: str = DEFAULT_ATRIUM_QDRANT_COLLECTION_PREFIX,
     once: bool = False,
     idle_interval_seconds: float | None = None,
+    empty_idle_interval_seconds: float | None = None,
+    wake_file: str | None = None,
 ) -> int:
     # Migrations run before the child loop so a timed-out child never owns
     # schema state. The actual PostgreSQL/Qdrant/embedding runtime is built in
@@ -109,6 +134,9 @@ def run_worker(
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     while not stop:
+        # Recorded before the poll: a write committed during the poll or the
+        # sleep-length query below must still end the sleep.
+        wake_baseline = _wake_mtime(wake_file) if wake_file else None
         result = run_isolated_with_deadline(
             lambda: _run_worker_batch(
                 dsn,
@@ -128,10 +156,19 @@ def run_worker(
             break
         # Idle backoff lets a serverless Postgres compute suspend between polls.
         had_work = getattr(result, "claimed", 1) > 0
-        _sleep_unless_stopped(
-            interval_seconds if had_work else idle_interval_seconds,
-            lambda: stop,
-        )
+        if had_work:
+            sleep_seconds = interval_seconds
+        elif _queue_is_empty(store, idle_interval_seconds, empty_idle_interval_seconds):
+            sleep_seconds = empty_idle_interval_seconds
+        else:
+            sleep_seconds = idle_interval_seconds
+        if wake_file:
+            _sleep_unless_stopped(
+                sleep_seconds,
+                lambda: stop or _wake_mtime(wake_file) != wake_baseline,
+            )
+        else:
+            _sleep_unless_stopped(sleep_seconds, lambda: stop)
     return 0
 
 
@@ -147,6 +184,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--worker-id", default="atrium-index-worker")
     parser.add_argument("--interval-seconds", type=float, default=5.0)
     parser.add_argument("--idle-interval-seconds", type=float, default=None)
+    parser.add_argument("--empty-idle-interval-seconds", type=float, default=None)
+    parser.add_argument("--wake-file")
     parser.add_argument("--batch-limit", type=int, default=32)
     parser.add_argument("--deadline-seconds", type=float, default=60.0)
     parser.add_argument("--once", action="store_true")
@@ -156,6 +195,19 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--idle-interval-seconds must be greater than 0")
         if args.idle_interval_seconds < args.interval_seconds:
             parser.error("--idle-interval-seconds must be >= --interval-seconds")
+    if args.empty_idle_interval_seconds is not None:
+        if args.empty_idle_interval_seconds <= 0:
+            parser.error("--empty-idle-interval-seconds must be greater than 0")
+        idle_floor = (
+            args.idle_interval_seconds
+            if args.idle_interval_seconds is not None
+            else args.interval_seconds
+        )
+        if args.empty_idle_interval_seconds < idle_floor:
+            parser.error(
+                "--empty-idle-interval-seconds must be >= --idle-interval-seconds "
+                "(--interval-seconds when unset)"
+            )
     try:
         qdrant_api_key = read_owner_secret_file(
             args.qdrant_api_key_file,
@@ -177,6 +229,8 @@ def main(argv: list[str] | None = None) -> int:
         deadline_seconds=args.deadline_seconds,
         once=args.once,
         idle_interval_seconds=args.idle_interval_seconds,
+        empty_idle_interval_seconds=args.empty_idle_interval_seconds,
+        wake_file=args.wake_file,
     )
 
 

@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import signal
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from mempalace_atrium.models import WorkerRun
 from mempalace_atrium.worker_service import (
     _run_worker_batch,
     _sleep_unless_stopped,
+    _wake_mtime,
     main,
     run_worker,
 )
@@ -47,6 +51,79 @@ def _run_one_batch_then_stop(run_result, **overrides):
         for sig, handler in previous.items():
             signal.signal(sig, handler)
     return sleep
+
+
+_EMPTY_BATCH = WorkerRun(claimed=0, indexed=0, failed=0, quarantined=0)
+
+
+def _set_mtime(path: Path, ns: int) -> None:
+    os.utime(path, ns=(ns, ns))
+
+
+def _run_with_wake_file(
+    wake_file: Path,
+    *,
+    run_results,
+    on_poll=None,
+    queue_depth=None,
+    sleep_effect=None,
+    **overrides,
+):
+    """Drive run_worker through one poll per entry of run_results, then stop.
+
+    `on_poll(index)` runs inside each poll; the last poll requests SIGTERM, so
+    a test that expects a sleep must supply a following poll. `time.sleep` is
+    recorded, never slept.
+    """
+    kwargs = {
+        "qdrant_url": "http://127.0.0.1:6339",
+        "qdrant_api_key": "test-token",
+        "alias": "mempalace-atrium-stage--serving",
+        "embedding_model": "deterministic",
+        "embedding_device": "cpu",
+        "worker_id": "test-worker",
+        "interval_seconds": 5.0,
+        "batch_limit": 32,
+        "deadline_seconds": 12.5,
+        "idle_interval_seconds": 60.0,
+        "empty_idle_interval_seconds": 600.0,
+        "wake_file": str(wake_file),
+    }
+    kwargs.update(overrides)
+    polls = []
+    sleeps: list[float] = []
+
+    def poll(_target, *, timeout_seconds):
+        index = len(polls)
+        polls.append(index)
+        if on_poll is not None:
+            on_poll(index)
+        if index + 1 >= len(run_results):
+            signal.raise_signal(signal.SIGTERM)
+        return run_results[index]
+
+    def record_sleep(seconds):
+        sleeps.append(seconds)
+        if sleep_effect is not None:
+            sleep_effect(len(sleeps))
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        with (
+            patch("mempalace_atrium.worker_service.PostgresStore") as store_type,
+            patch(
+                "mempalace_atrium.worker_service.run_isolated_with_deadline",
+                side_effect=poll,
+            ),
+            patch("mempalace_atrium.worker_service.time.sleep", side_effect=record_sleep),
+        ):
+            if queue_depth is not None:
+                store_type.return_value.queue_depth = queue_depth
+            run_worker("postgresql://test", **kwargs)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return sleeps, len(polls), store_type
 
 
 class WorkerServiceTests(unittest.TestCase):
@@ -239,6 +316,185 @@ class WorkerServiceTests(unittest.TestCase):
 
         self.assertEqual(sleeps, [1.0, 1.0])
 
+    def test_unconfigured_worker_never_queries_queue_depth(self) -> None:
+        for overrides in ({}, {"idle_interval_seconds": 600.0}):
+            with self.subTest(overrides=overrides):
+                with patch("mempalace_atrium.worker_service.PostgresStore") as store_type:
+                    sleep = _run_one_batch_then_stop(_EMPTY_BATCH, **overrides)
+                store_type.return_value.queue_depth.assert_not_called()
+                self.assertEqual(sleep.call_args.args[0], overrides.get("idle_interval_seconds", 5.0))
+
+    def test_unconfigured_worker_does_not_watch_a_wake_file(self) -> None:
+        with patch("mempalace_atrium.worker_service._wake_mtime") as wake_mtime:
+            sleep = _run_one_batch_then_stop(_EMPTY_BATCH, idle_interval_seconds=600.0)
+
+        wake_mtime.assert_not_called()
+        self.assertEqual(sleep.call_args.args[0], 600.0)
+
+    def test_wake_file_alone_keeps_the_idle_interval_without_a_queue_query(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wake_file = Path(tmp) / "wake"
+            queue_depth = MagicMock()
+            sleeps, polls, _ = _run_with_wake_file(
+                wake_file,
+                run_results=[_EMPTY_BATCH, _EMPTY_BATCH],
+                idle_interval_seconds=3.0,
+                empty_idle_interval_seconds=None,
+                queue_depth=queue_depth,
+            )
+
+        queue_depth.assert_not_called()
+        self.assertEqual(polls, 2)
+        self.assertEqual(sleeps, [1.0, 1.0, 1.0])
+
+    def test_empty_queue_sleeps_the_empty_idle_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wake_file = Path(tmp) / "wake"
+            queue_depth = MagicMock(return_value=MagicMock(count=0))
+            with patch("mempalace_atrium.worker_service._sleep_unless_stopped") as sleep:
+                sleep.side_effect = lambda *_: signal.raise_signal(signal.SIGTERM)
+                _run_with_wake_file(
+                    wake_file, run_results=[_EMPTY_BATCH], queue_depth=queue_depth
+                )
+
+        queue_depth.assert_called_once_with()
+        self.assertEqual(sleep.call_args.args[0], 600.0)
+
+    def test_pending_queue_keeps_the_idle_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wake_file = Path(tmp) / "wake"
+            queue_depth = MagicMock(return_value=MagicMock(count=2))
+            with patch("mempalace_atrium.worker_service._sleep_unless_stopped") as sleep:
+                sleep.side_effect = lambda *_: signal.raise_signal(signal.SIGTERM)
+                _run_with_wake_file(
+                    wake_file, run_results=[_EMPTY_BATCH], queue_depth=queue_depth
+                )
+
+        self.assertEqual(sleep.call_args.args[0], 60.0)
+
+    def test_queue_depth_failure_falls_back_to_the_idle_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wake_file = Path(tmp) / "wake"
+            queue_depth = MagicMock(side_effect=RuntimeError("database unavailable"))
+            with patch("mempalace_atrium.worker_service._sleep_unless_stopped") as sleep:
+                sleep.side_effect = lambda *_: signal.raise_signal(signal.SIGTERM)
+                _run_with_wake_file(
+                    wake_file, run_results=[_EMPTY_BATCH], queue_depth=queue_depth
+                )
+
+        self.assertEqual(sleep.call_args.args[0], 60.0)
+
+    def test_busy_batch_sleeps_the_normal_interval_and_skips_the_queue_query(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wake_file = Path(tmp) / "wake"
+            queue_depth = MagicMock()
+            with patch("mempalace_atrium.worker_service._sleep_unless_stopped") as sleep:
+                sleep.side_effect = lambda *_: signal.raise_signal(signal.SIGTERM)
+                _run_with_wake_file(
+                    wake_file,
+                    run_results=[WorkerRun(claimed=3, indexed=3, failed=0, quarantined=0)],
+                    queue_depth=queue_depth,
+                )
+
+        queue_depth.assert_not_called()
+        self.assertEqual(sleep.call_args.args[0], 5.0)
+
+    def test_empty_queue_sleep_ends_on_the_next_slice_after_a_wake_file_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wake_file = Path(tmp) / "wake"
+            wake_file.touch()
+            _set_mtime(wake_file, 1_000_000_000)
+
+            def api_commits_a_write(count: int) -> None:
+                if count == 2:
+                    _set_mtime(wake_file, 2_000_000_000)
+
+            sleeps, polls, _ = _run_with_wake_file(
+                wake_file,
+                run_results=[_EMPTY_BATCH, _EMPTY_BATCH],
+                queue_depth=MagicMock(return_value=MagicMock(count=0)),
+                sleep_effect=api_commits_a_write,
+            )
+
+        # Two slices of the 600 s sleep, then the change ends it and the worker polls again.
+        self.assertEqual(sleeps, [1.0, 1.0])
+        self.assertEqual(polls, 2)
+
+    def test_wake_file_created_during_the_sleep_wakes_the_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wake_file = Path(tmp) / "wake"
+
+            def api_creates_the_file(count: int) -> None:
+                if count == 1:
+                    wake_file.touch()
+
+            sleeps, polls, _ = _run_with_wake_file(
+                wake_file,
+                run_results=[_EMPTY_BATCH, _EMPTY_BATCH],
+                queue_depth=MagicMock(return_value=MagicMock(count=0)),
+                sleep_effect=api_creates_the_file,
+            )
+
+        self.assertEqual(sleeps, [1.0])
+        self.assertEqual(polls, 2)
+
+    def test_write_committed_during_the_poll_ends_the_next_sleep_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wake_file = Path(tmp) / "wake"
+            wake_file.touch()
+            _set_mtime(wake_file, 1_000_000_000)
+
+            def api_commits_during_poll(index: int) -> None:
+                if index == 0:
+                    _set_mtime(wake_file, 2_000_000_000)
+
+            sleeps, polls, _ = _run_with_wake_file(
+                wake_file,
+                run_results=[_EMPTY_BATCH, _EMPTY_BATCH],
+                on_poll=api_commits_during_poll,
+                queue_depth=MagicMock(return_value=MagicMock(count=0)),
+            )
+
+        self.assertEqual(sleeps, [])
+        self.assertEqual(polls, 2)
+
+    def test_unchanged_wake_file_sleeps_the_whole_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wake_file = Path(tmp) / "wake"
+            wake_file.touch()
+            sleeps, polls, _ = _run_with_wake_file(
+                wake_file,
+                run_results=[_EMPTY_BATCH, _EMPTY_BATCH],
+                idle_interval_seconds=3.0,
+                empty_idle_interval_seconds=3.0,
+            )
+
+        self.assertEqual(sleeps, [1.0, 1.0, 1.0])
+        self.assertEqual(polls, 2)
+
+    def test_missing_wake_file_neither_crashes_nor_wakes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wake_file = Path(tmp) / "wake"
+            sleeps, polls, _ = _run_with_wake_file(
+                wake_file,
+                run_results=[_EMPTY_BATCH, _EMPTY_BATCH],
+                idle_interval_seconds=2.0,
+                empty_idle_interval_seconds=2.0,
+            )
+
+        self.assertEqual(sleeps, [1.0, 1.0])
+        self.assertEqual(polls, 2)
+
+    def test_wake_mtime_treats_any_os_error_as_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wake_file = Path(tmp) / "wake"
+            self.assertIsNone(_wake_mtime(str(wake_file)))
+            wake_file.touch()
+            _set_mtime(wake_file, 1_234_567_890)
+            self.assertEqual(_wake_mtime(str(wake_file)), 1_234_567_890)
+            with patch("mempalace_atrium.worker_service.os.stat", side_effect=PermissionError):
+                self.assertIsNone(_wake_mtime(str(wake_file)))
+
     def test_idle_interval_validation_rejects_bad_values(self) -> None:
         for flags in (
             ["--idle-interval-seconds", "0"],
@@ -264,6 +520,75 @@ class WorkerServiceTests(unittest.TestCase):
                     )
                 self.assertEqual(raised.exception.code, 2)
                 run.assert_not_called()
+
+    def test_empty_idle_interval_validation_rejects_bad_values(self) -> None:
+        for flags in (
+            ["--empty-idle-interval-seconds", "0"],
+            ["--empty-idle-interval-seconds", "-1"],
+            ["--empty-idle-interval-seconds", "2", "--interval-seconds", "5"],
+            ["--empty-idle-interval-seconds", "50", "--idle-interval-seconds", "60"],
+        ):
+            with self.subTest(flags=flags):
+                with (
+                    patch("mempalace_atrium.worker_service.run_worker") as run,
+                    contextlib.redirect_stderr(io.StringIO()),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    main(self._base_args(*flags))
+                self.assertEqual(raised.exception.code, 2)
+                run.assert_not_called()
+
+    def test_wake_flags_reach_run_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "qdrant-key"
+            key_file.write_text("token\n")
+            key_file.chmod(0o600)
+            wake_file = Path(tmp) / "wake"
+            with patch("mempalace_atrium.worker_service.run_worker", return_value=0) as run:
+                code = main(
+                    [
+                        "--dsn",
+                        "postgresql://test",
+                        "--qdrant-url",
+                        "http://127.0.0.1:6339",
+                        "--qdrant-api-key-file",
+                        str(key_file),
+                        "--idle-interval-seconds",
+                        "60",
+                        "--empty-idle-interval-seconds",
+                        "60",
+                        "--wake-file",
+                        str(wake_file),
+                    ]
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(run.call_args.kwargs["empty_idle_interval_seconds"], 60.0)
+                self.assertEqual(run.call_args.kwargs["wake_file"], str(wake_file))
+
+                main(
+                    [
+                        "--dsn",
+                        "postgresql://test",
+                        "--qdrant-url",
+                        "http://127.0.0.1:6339",
+                        "--qdrant-api-key-file",
+                        str(key_file),
+                    ]
+                )
+                self.assertIsNone(run.call_args.kwargs["empty_idle_interval_seconds"])
+                self.assertIsNone(run.call_args.kwargs["wake_file"])
+
+    @staticmethod
+    def _base_args(*flags: str) -> list[str]:
+        return [
+            "--dsn",
+            "postgresql://test",
+            "--qdrant-url",
+            "http://127.0.0.1:6339",
+            "--qdrant-api-key-file",
+            "/nonexistent",
+            *flags,
+        ]
 
 
 if __name__ == "__main__":
