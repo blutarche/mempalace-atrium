@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -11,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from mempalace_atrium.api import MemoryAPI
+from mempalace_atrium.hashing import canonical_json
 from mempalace_atrium.models import SearchHit, SubmitRequest
 from mempalace_atrium.postgres import PostgresStore
 from mempalace_atrium.projection import ProjectionManager
@@ -193,3 +195,118 @@ def test_qdrant_outage_finds_old_canonical_matches_beyond_the_scan_budget(databa
         found = api.memory_search("saffron", canonical_scan_budget=100)
     assert [hit.memory_id for hit in found.hits] == [target.memory_id]
     assert found.error_code == "QDRANT_UNAVAILABLE"
+
+
+def _manifest_hash(manifest):
+    return hashlib.sha256(canonical_json(manifest).encode("utf-8")).hexdigest()
+
+
+def _serving_generation(store):
+    store.submit(SubmitRequest(
+        operation_id="generation-op",
+        memory_id="generation-memory",
+        content="generation content",
+        metadata={"room": "verified"},
+    ))
+    candidate = ProjectionManager().build_candidate(store)
+    candidate.collection_name = "generation-collection"
+    store.save_generation(candidate)
+    store.mark_generation_validated(candidate)
+    store.mark_generation_serving(candidate)
+    return candidate
+
+
+def test_generation_row_stores_manifest_hash_without_a_manifest_copy(database):
+    store, connect = database
+    candidate = _serving_generation(store)
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT manifest_json, manifest_hash FROM index_generations WHERE generation_id = %s",
+            (candidate.generation_id,),
+        ).fetchone()
+    assert row == (None, _manifest_hash(candidate.manifest))
+    store.save_generation(candidate)
+    candidate.manifest = {}
+    with pytest.raises(ValueError, match="immutable"):
+        store.save_generation(candidate)
+
+
+def test_restart_restores_serving_generation_from_manifest_hash(database):
+    store, _connect = database
+    candidate = _serving_generation(store)
+    metadata = store.serving_generation_candidate_metadata()
+    assert "manifest" not in metadata
+    with patch("mempalace_atrium.service.PostgresStore", return_value=store):
+        api = build_api("synthetic")
+    serving = api.projection.serving_generation()
+    assert serving is not None
+    assert serving.generation_id == candidate.generation_id
+    assert serving.source_sequence == candidate.source_sequence
+    assert serving.manifest == candidate.manifest
+    assert serving.records == candidate.records
+
+
+def test_restore_rejects_records_changed_under_the_same_watermark(database):
+    store, connect = database
+    _serving_generation(store)
+    with connect() as conn:
+        conn.execute(
+            "UPDATE memory_revisions SET metadata_json = %s::jsonb WHERE memory_id = 'generation-memory'",
+            (json.dumps({"room": "tampered"}),),
+        )
+    projection = ProjectionManager()
+    assert projection.restore_serving_generation(store, store.serving_generation_candidate_metadata()) is None
+    assert projection.serving_generation() is None
+
+
+def test_legacy_generation_row_with_a_manifest_copy_still_restores(database):
+    store, connect = database
+    store.submit(SubmitRequest(operation_id="legacy-op", memory_id="legacy-memory", content="legacy content"))
+    candidate = ProjectionManager().build_candidate(store)
+    candidate.collection_name = "legacy-collection"
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO index_generations (
+                generation_id, source_sequence, manifest_json, collection_name,
+                manifest_hash, validation_status, promoted_at
+            ) VALUES (%s, %s, %s::jsonb, %s, %s, 'serving', now())
+            """,
+            (
+                candidate.generation_id,
+                candidate.source_sequence,
+                json.dumps(candidate.manifest),
+                candidate.collection_name,
+                _manifest_hash(candidate.manifest),
+            ),
+        )
+    restored = ProjectionManager().restore_serving_generation(store, store.serving_generation_candidate_metadata())
+    assert restored is not None
+    assert restored.generation_id == candidate.generation_id
+    assert restored.records == candidate.records
+    store.save_generation(candidate)
+
+
+def test_migration_008_clears_persisted_generation_manifests(database):
+    store, connect = database
+    with connect() as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version = '008_drop_generation_manifest_copy.sql'")
+        conn.execute("ALTER TABLE index_generations ALTER COLUMN manifest_json SET NOT NULL")
+        conn.execute(
+            "INSERT INTO index_generations (generation_id, source_sequence, manifest_json, manifest_hash, validation_status) VALUES ('pre-008', 1, %s::jsonb, %s, 'superseded')",
+            (json.dumps({"memory\x1f1": {"memory_id": "memory", "revision": 1}}), "a" * 64),
+        )
+    store.apply_migrations()
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT manifest_json, manifest_hash FROM index_generations WHERE generation_id = 'pre-008'"
+        ).fetchone()
+        nullable, = conn.execute(
+            """
+            SELECT is_nullable FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'index_generations' AND column_name = 'manifest_json'
+            """
+        ).fetchone()
+    assert row == (None, "a" * 64)
+    assert nullable == "YES"

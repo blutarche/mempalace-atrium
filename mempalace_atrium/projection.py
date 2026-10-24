@@ -129,30 +129,31 @@ class ProjectionManager:
     ) -> CandidateGeneration | None:
         """Restore a persisted serving generation after an API restart.
 
-        The persisted manifest is treated as untrusted projection metadata:
-        it must exactly match the current PostgreSQL records at its watermark
-        before the generation is exposed as serving.
+        Only the persisted manifest hash is consulted, and it is untrusted:
+        the manifest re-derived from the PostgreSQL records at its watermark
+        must hash to it before the generation is exposed as serving.
         """
         if metadata is None:
             return None
-        required = ("generation_id", "source_sequence", "manifest", "manifest_hash")
+        required = ("generation_id", "source_sequence", "manifest_hash")
         if any(metadata.get(key) is None for key in required):
             raise ProjectionValidationError("persisted serving generation metadata is incomplete")
-        expected_manifest_hash = hashlib.sha256(
-            canonical_json(metadata["manifest"]).encode("utf-8")
-        ).hexdigest()
-        if metadata["manifest_hash"] != expected_manifest_hash:
-            return None
         source_sequence = int(metadata["source_sequence"])
         records = {
             (record.memory_id, record.revision): record
             for record in store.current_records(source_sequence)
         }
+        manifest = self.manifest_for_records(records)
+        actual_manifest_hash = hashlib.sha256(
+            canonical_json(manifest).encode("utf-8")
+        ).hexdigest()
+        if metadata["manifest_hash"] != actual_manifest_hash:
+            return None
         candidate = CandidateGeneration(
             generation_id=str(metadata["generation_id"]),
             source_sequence=source_sequence,
             records=records,
-            manifest=dict(metadata["manifest"]),
+            manifest=manifest,
             collection_name=metadata.get("collection_name"),
             validation_status="candidate",
         )

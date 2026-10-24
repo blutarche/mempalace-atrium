@@ -316,7 +316,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(restored.generation_id, serving.generation_id)
         self.assertEqual(restored_projection.serving_generation().source_sequence, submitted.canonical_sequence)
 
-        metadata["manifest"] = {}
+        metadata["manifest_hash"] = "0" * 64
         self.assertIsNone(ProjectionManager().restore_serving_generation(self.store, metadata))
 
 

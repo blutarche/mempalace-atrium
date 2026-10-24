@@ -1202,7 +1202,7 @@ class PostgresStore:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT source_sequence, manifest_json,
+                        SELECT source_sequence,
                                embedding_model_version, preprocessing_version,
                                collection_name, manifest_hash
                         FROM index_generations
@@ -1215,11 +1215,10 @@ class PostgresStore:
                     if existing is not None:
                         if (
                             int(existing[0]) != candidate.source_sequence
-                            or canonical_json(_json_value(existing[1])) != canonical_json(candidate.manifest)
-                            or existing[2] != candidate.embedding_model_version
-                            or existing[3] != candidate.preprocessing_version
-                            or existing[4] != candidate.collection_name
-                            or existing[5] != manifest_hash
+                            or existing[1] != candidate.embedding_model_version
+                            or existing[2] != candidate.preprocessing_version
+                            or existing[3] != candidate.collection_name
+                            or existing[4] != manifest_hash
                         ):
                             raise ValueError("checkpoint generation is immutable")
                         if snapshot_metadata is not None:
@@ -1245,16 +1244,15 @@ class PostgresStore:
                     cur.execute(
                         """
                         INSERT INTO index_generations(
-                            generation_id, source_sequence, manifest_json,
+                            generation_id, source_sequence,
                             embedding_model_version, preprocessing_version,
                             collection_name, manifest_hash, snapshot_name,
                             snapshot_checksum, snapshot_size, validation_status
-                        ) VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, 'candidate')
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'candidate')
                         """,
                         (
                             candidate.generation_id,
                             candidate.source_sequence,
-                            json.dumps(candidate.manifest),
                             candidate.embedding_model_version,
                             candidate.preprocessing_version,
                             candidate.collection_name,
@@ -1428,14 +1426,14 @@ class PostgresStore:
             conn.close()
 
     def serving_generation_candidate_metadata(self) -> dict[str, Any] | None:
-        """Return persisted manifest data needed to restore a serving projection."""
+        """Return the persisted manifest hash needed to restore a serving projection."""
         conn = self._connect()
         try:
             with conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT generation_id, source_sequence, manifest_json,
+                        SELECT generation_id, source_sequence,
                                manifest_hash, collection_name
                         FROM index_generations
                         WHERE validation_status = 'serving'
@@ -1449,9 +1447,8 @@ class PostgresStore:
                     return {
                         "generation_id": row[0],
                         "source_sequence": int(row[1]),
-                        "manifest": _json_value(row[2]),
-                        "manifest_hash": row[3],
-                        "collection_name": row[4],
+                        "manifest_hash": row[2],
+                        "collection_name": row[3],
                     }
         finally:
             conn.close()
