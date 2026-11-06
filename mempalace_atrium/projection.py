@@ -5,11 +5,11 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Mapping
 
 from .errors import ProjectionValidationError
 from .hashing import canonical_json
-from .models import MemoryRecord, SearchHit
+from .models import MemoryRecord, SearchHit, metadata_matches, normalize_search_filters
 
 
 @dataclass
@@ -173,13 +173,19 @@ class ProjectionManager:
         *,
         limit: int = 10,
         scan_budget: int = 100,
+        filters: Mapping[str, str] | None = None,
     ) -> list[SearchHit]:
+        active_filters = normalize_search_filters(filters)
         generation = self.serving_generation()
         if generation is None or limit <= 0 or scan_budget <= 0:
             return []
         terms = [term for term in re.split(r"\s+", query.casefold()) if term]
         records = sorted(
-            generation.records.values(),
+            (
+                record
+                for record in generation.records.values()
+                if metadata_matches(record.metadata, active_filters)
+            ),
             key=lambda record: (record.canonical_sequence, record.memory_id),
             reverse=True,
         )[:scan_budget]

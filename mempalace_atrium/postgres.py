@@ -7,7 +7,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .errors import (
     ExpectedRevisionConflict,
@@ -815,8 +815,20 @@ class PostgresStore:
         finally:
             conn.close()
 
-    def search_canonical(self, query: str, *, limit: int = 10, scan_budget: int = 100) -> list:
-        from .models import SearchHit
+    def search_canonical(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        scan_budget: int = 100,
+        filters: Mapping[str, str] | None = None,
+    ) -> list:
+        from .models import SearchHit, normalize_search_filters
+
+        active_filters = normalize_search_filters(filters)
+        # Keys come from the fixed allowlist, but both are bound parameters anyway.
+        filter_sql = " AND metadata_json->>%s = %s" * len(active_filters)
+        filter_params = tuple(item for pair in active_filters.items() for item in pair)
 
         bounded_limit = min(max(limit, 0), max(scan_budget, 0))
         conn = self._connect()
@@ -825,13 +837,13 @@ class PostgresStore:
                 with conn.cursor() as cur:
                     if not query.strip():
                         cur.execute(
-                            "SELECT memory_id, revision, content, metadata_json, canonical_sequence FROM memory_current_full WHERE NOT tombstone ORDER BY canonical_sequence DESC LIMIT %s",
-                            (bounded_limit,),
+                            "SELECT memory_id, revision, content, metadata_json, canonical_sequence FROM memory_current_full WHERE NOT tombstone" + filter_sql + " ORDER BY canonical_sequence DESC LIMIT %s",
+                            (*filter_params, bounded_limit),
                         )
                     else:
                         cur.execute(
-                            "SELECT memory_id, revision, content, metadata_json, canonical_sequence, ts_rank_cd(search_vector, plainto_tsquery('simple', %s)) AS score FROM memory_current_full WHERE NOT tombstone AND search_vector @@ plainto_tsquery('simple', %s) ORDER BY score DESC, canonical_sequence DESC LIMIT %s",
-                            (query, query, bounded_limit),
+                            "SELECT memory_id, revision, content, metadata_json, canonical_sequence, ts_rank_cd(search_vector, plainto_tsquery('simple', %s)) AS score FROM memory_current_full WHERE NOT tombstone AND search_vector @@ plainto_tsquery('simple', %s)" + filter_sql + " ORDER BY score DESC, canonical_sequence DESC LIMIT %s",
+                            (query, query, *filter_params, bounded_limit),
                         )
                     rows = cur.fetchall()
         finally:

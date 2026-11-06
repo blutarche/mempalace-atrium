@@ -6,7 +6,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .errors import (
     AmbiguousResponse,
@@ -452,6 +452,7 @@ class InMemoryPostgres:
         *,
         limit: int = 10,
         scan_budget: int = 100,
+        filters: Mapping[str, str] | None = None,
     ) -> list:
         """Bounded lexical fallback over current canonical heads.
 
@@ -463,10 +464,17 @@ class InMemoryPostgres:
         if limit <= 0 or scan_budget <= 0:
             self._last_scan_count = 0
             return []
+        from .models import metadata_matches, normalize_search_filters
+
+        active_filters = normalize_search_filters(filters)
         terms = [term for term in query.casefold().split() if term]
         with self._lock:
             records = sorted(
-                self._current.values(),
+                (
+                    record
+                    for record in self._current.values()
+                    if metadata_matches(record.metadata, active_filters)
+                ),
                 key=lambda record: (record.canonical_sequence, record.memory_id),
                 reverse=True,
             )

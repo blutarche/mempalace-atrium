@@ -782,10 +782,18 @@ class MCPCompatibilityAdapter:
         if len(query) > 250:
             raise CompatibilityCallError("INVALID_ARGUMENT", "query cannot exceed 250 characters")
         limit = _bounded_int(arguments.get("limit"), "limit", default=5, low=1, high=100)
-        result = self.api.memory_search(query, limit=limit)
         wing = _optional_text(arguments, "wing")
         room = _optional_text(arguments, "room")
         source_file = _optional_text(arguments, "source_file")
+        result = self.api.memory_search(
+            query,
+            limit=limit,
+            filters={
+                key: value
+                for key, value in (("wing", wing), ("room", room), ("source_file", source_file))
+                if value
+            },
+        )
         since = _parse_time(arguments.get("since"), "since")
         before = _parse_time(arguments.get("before"), "before")
         if since is not None and before is not None and since >= before:

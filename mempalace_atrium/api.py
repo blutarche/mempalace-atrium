@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any, Mapping
 
 from .hashing import content_hash
-from .models import SearchHit, SearchResult, SubmitRequest
+from .models import normalize_search_filters, SearchHit, SearchResult, SubmitRequest
 
 
 MAX_BATCH_ITEMS = 64
@@ -228,7 +228,9 @@ class MemoryAPI:
         minimum_sequence: int | None = None,
         wait_seconds: float = 0.0,
         canonical_scan_budget: int | None = None,
+        filters: Mapping[str, str] | None = None,
     ) -> SearchResult:
+        active_filters = normalize_search_filters(filters)
         if wait_seconds < 0:
             raise ValueError("wait_seconds cannot be negative")
         # This spike has no background scheduler to await. A caller receives a
@@ -248,7 +250,11 @@ class MemoryAPI:
             try:
                 projected = self._current_semantic_hits(
                     _semantic_hits(
-                        self.semantic_backend.search(query, limit=bounded_limit)
+                        self.semantic_backend.search(
+                            query,
+                            limit=bounded_limit,
+                            **({"filters": active_filters} if active_filters else {}),
+                        )
                     )
                 )
                 semantic_available = True
@@ -260,6 +266,7 @@ class MemoryAPI:
                     query,
                     limit=bounded_limit,
                     scan_budget=max(budget, 0),
+                    filters=active_filters,
                 )
                 semantic_failed = True
         else:
@@ -267,11 +274,13 @@ class MemoryAPI:
                 query,
                 limit=bounded_limit,
                 scan_budget=max(budget, 0),
+                filters=active_filters,
             )
         canonical = self.store.search_canonical(
             query,
             limit=bounded_limit,
             scan_budget=max(budget, 0),
+            filters=active_filters,
         )
         generation, projection_state, indexed_through, generation_id = (
             self._serving_projection_freshness()

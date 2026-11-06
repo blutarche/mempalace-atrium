@@ -1271,6 +1271,53 @@ class StackSliceTests(unittest.TestCase):
         self.assertEqual(entry["metadata"], {"source": "canonical"})
         self.assertEqual(entry["canonical_sequence"], payload["canonical_sequence"])
 
+    def test_qdrant_search_sends_metadata_filter(self) -> None:
+        bodies = []
+
+        def opener(request, timeout):
+            bodies.append(json.loads(request.data.decode()))
+            return _FakeHTTPResponse(b'{"result": []}')
+
+        backend = QdrantProjectionBackend(
+            "http://qdrant.local",
+            serving_collection="mempalace-atrium--generation-filtered",
+            opener=opener,
+            vectorizer=lambda _content: [1.0, 0.0],
+        )
+        backend.search("q", filters={"room": "decisions", "wing": "w"})
+        backend.search("q")
+        self.assertEqual(
+            bodies[0]["filter"],
+            {
+                "must": [
+                    {"key": "metadata.wing", "match": {"value": "w"}},
+                    {"key": "metadata.room", "match": {"value": "decisions"}},
+                ]
+            },
+        )
+        self.assertNotIn("filter", bodies[1])
+
+    def test_postgres_search_canonical_binds_filter_parameters(self) -> None:
+        connection = _RecordingConnection()
+        store = PostgresStore(connection_factory=lambda: connection)
+        original = _RecordingConnection.cursor
+
+        def cursor(self_):
+            cur = original(self_)
+            cur.fetchall = lambda: []
+            return cur
+
+        with patch.object(_RecordingConnection, "cursor", cursor):
+            store.search_canonical("q", limit=5, filters={"room": "decisions"})
+            store.search_canonical("", limit=5, filters={"room": "decisions", "wing": "w"})
+        sql, args = connection.calls[0]
+        self.assertIn("AND metadata_json->>%s = %s", sql)
+        self.assertEqual(args, ("q", "q", "room", "decisions", 5))
+        self.assertNotIn("decisions", sql)
+        sql, args = connection.calls[1]
+        self.assertEqual(sql.count("metadata_json->>%s = %s"), 2)
+        self.assertEqual(args, ("wing", "w", "room", "decisions", 5))
+
     def test_save_generation_persists_snapshot_binding_fields(self) -> None:
         connection = _RecordingConnection()
         store = PostgresStore(connection_factory=lambda: connection)

@@ -8,7 +8,7 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, ContextManager, cast
+from typing import Any, Callable, ContextManager, Mapping, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -431,19 +431,31 @@ class QdrantProjectionBackend:
         limit: int = 10,
         collection_name: str | None = None,
         deadline_seconds: float | None = None,
+        filters: Mapping[str, str] | None = None,
     ) -> list[dict[str, Any]]:
+        from .models import normalize_search_filters
+
+        active_filters = normalize_search_filters(filters)
         target = collection_name or self._serving_collection_name(
             deadline_seconds=deadline_seconds or self.timeout_seconds
         )
+        body: dict[str, Any] = {
+            "vector": self._embed_texts([content])[0],
+            "limit": max(0, limit),
+            "with_payload": True,
+            "with_vector": False,
+        }
+        if active_filters:
+            body["filter"] = {
+                "must": [
+                    {"key": f"metadata.{key}", "match": {"value": value}}
+                    for key, value in active_filters.items()
+                ]
+            }
         response = self._request(
             "POST",
             f"/collections/{quote(target, safe='')}/points/search",
-            body={
-                "vector": self._embed_texts([content])[0],
-                "limit": max(0, limit),
-                "with_payload": True,
-                "with_vector": False,
-            },
+            body=body,
             timeout_seconds=deadline_seconds or self.timeout_seconds,
         )
         return list((response.get("result") or []))

@@ -25,6 +25,39 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(len(COMPATIBILITY_TOOL_NAMES), 45)
         self.assertTrue(all(name.startswith("mempalace_") for name in COMPATIBILITY_TOOL_NAMES))
 
+    def test_search_filters_apply_before_ranking(self) -> None:
+        for index in range(30):
+            self.api.call_tool(
+                "mempalace_add_drawer",
+                {
+                    "wing": "w",
+                    "room": "technical",
+                    "content": f"filterterm filterterm filterterm filterterm technical {index}",
+                    "source_file": "t.md",
+                },
+            )
+        decision_ids = set()
+        for index in range(3):
+            added = self.api.call_tool(
+                "mempalace_add_drawer",
+                {"wing": "w", "room": "decisions", "content": f"filterterm decision {index}", "source_file": "d.md"},
+            )
+            decision_ids.add(added["drawer_id"])
+
+        searched = self.api.call_tool(
+            "mempalace_search", {"query": "filterterm", "room": "decisions", "limit": 5}
+        )
+        self.assertEqual({hit["drawer_id"] for hit in searched["results"]}, decision_ids)
+
+        by_source = self.api.call_tool(
+            "mempalace_search", {"query": "filterterm", "source_file": "d.md", "limit": 5}
+        )
+        self.assertEqual(by_source["count"], 3)
+
+    def test_memory_search_rejects_unknown_filter_key(self) -> None:
+        with self.assertRaises(ValueError):
+            self.api.memory_search("x", filters={"metadata_json": "y"})
+
     def test_unknown_and_unsafe_operations_return_stable_errors(self) -> None:
         unknown = self.api.call_tool("mempalace_execute_sql", {})
         self.assertEqual(unknown["ok"], False)
