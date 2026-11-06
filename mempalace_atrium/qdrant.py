@@ -198,6 +198,16 @@ class QdrantProjectionBackend:
             body={"vectors": {"size": vector_size, "distance": "Cosine"}},
             timeout_seconds=deadline_seconds,
         )
+        # Qdrant Cloud strict mode rejects filters on unindexed payload keys.
+        from .models import SEARCH_FILTER_KEYS
+
+        for key in SEARCH_FILTER_KEYS:
+            self._request(
+                "PUT",
+                f"/collections/{quote(collection_name, safe='')}/index?wait=true",
+                body={"field_name": f"metadata.{key}", "field_schema": "keyword"},
+                timeout_seconds=deadline_seconds,
+            )
 
     def _embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:

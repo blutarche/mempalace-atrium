@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 from decimal import Decimal
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1296,6 +1296,29 @@ class StackSliceTests(unittest.TestCase):
             },
         )
         self.assertNotIn("filter", bodies[1])
+
+    def test_new_qdrant_collection_indexes_filter_keys(self) -> None:
+        calls = []
+
+        def opener(request, timeout):
+            calls.append((request.get_method(), request.full_url, request.data))
+            if request.get_method() == "GET":
+                raise HTTPError(request.full_url, 404, "missing", {}, None)
+            return _FakeHTTPResponse(b'{"result": true}')
+
+        backend = QdrantProjectionBackend(
+            "http://qdrant.local",
+            serving_collection="mempalace-atrium--generation-new",
+            opener=opener,
+            vectorizer=lambda _content: [1.0, 0.0],
+        )
+        backend._ensure_collection("c", vector_size=2, deadline_seconds=1.0)
+        indexed = [
+            json.loads(data)["field_name"]
+            for method, url, data in calls
+            if method == "PUT" and "/index" in url
+        ]
+        self.assertEqual(indexed, ["metadata.wing", "metadata.room", "metadata.source_file"])
 
     def test_postgres_search_canonical_binds_filter_parameters(self) -> None:
         connection = _RecordingConnection()
