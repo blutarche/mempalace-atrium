@@ -16,7 +16,7 @@ from .qdrant import (
     QdrantProjectionBackend,
 )
 from .secret_files import read_owner_secret_file
-from .worker import IndexWorker, run_isolated_with_deadline
+from .worker import IndexWorker, PersistentIsolatedRunner
 
 
 class _LazyVectorizer:
@@ -32,6 +32,11 @@ class _LazyVectorizer:
         if self._provider is None:
             self._provider = load_embedding(self.alias, device=self.device)
         return self._provider.embed_documents(texts)
+
+
+# Per-child state: the forked batch child keeps the loaded model across batches.
+# The parent never calls _run_worker_batch, so it never holds a model.
+_VECTORIZERS: dict[tuple[str, str], _LazyVectorizer] = {}
 
 
 def _run_worker_batch(
@@ -51,7 +56,10 @@ def _run_worker_batch(
     store = PostgresStore(dsn)
     vectorizer = None
     if embedding_model != "deterministic":
-        vectorizer = _LazyVectorizer(embedding_model, embedding_device)
+        key = (embedding_model, embedding_device)
+        vectorizer = _VECTORIZERS.get(key)
+        if vectorizer is None:
+            vectorizer = _VECTORIZERS[key] = _LazyVectorizer(embedding_model, embedding_device)
     backend = QdrantProjectionBackend(
         qdrant_url,
         alias=alias,
@@ -137,42 +145,46 @@ def run_worker(
 
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
-    while not stop:
-        # Recorded before the poll: a write committed during the poll or the
-        # sleep-length query below must still end the sleep.
-        wake_baseline = _wake_mtime(wake_file) if wake_file else None
-        result = run_isolated_with_deadline(
-            lambda: _run_worker_batch(
-                dsn,
-                qdrant_url=qdrant_url,
-                qdrant_api_key=qdrant_api_key,
-                alias=alias,
-                collection_prefix=collection_prefix,
-                embedding_model=embedding_model,
-                embedding_device=embedding_device,
-                worker_id=worker_id,
-                batch_limit=batch_limit,
-                deadline_seconds=deadline_seconds,
-            ),
-            timeout_seconds=deadline_seconds,
-        )
-        if once:
-            break
-        # Idle backoff lets a serverless Postgres compute suspend between polls.
-        had_work = getattr(result, "claimed", 1) > 0
-        if had_work:
-            sleep_seconds = interval_seconds
-        elif _queue_is_empty(store, idle_interval_seconds, empty_idle_interval_seconds):
-            sleep_seconds = empty_idle_interval_seconds
-        else:
-            sleep_seconds = idle_interval_seconds
-        if wake_file:
-            _sleep_unless_stopped(
-                sleep_seconds,
-                lambda: stop or _wake_mtime(wake_file) != wake_baseline,
+    runner = PersistentIsolatedRunner(_run_worker_batch)
+    try:
+        while not stop:
+            # Recorded before the poll: a write committed during the poll or the
+            # sleep-length query below must still end the sleep.
+            wake_baseline = _wake_mtime(wake_file) if wake_file else None
+            result = runner.run(
+                {
+                    "dsn": dsn,
+                    "qdrant_url": qdrant_url,
+                    "qdrant_api_key": qdrant_api_key,
+                    "alias": alias,
+                    "collection_prefix": collection_prefix,
+                    "embedding_model": embedding_model,
+                    "embedding_device": embedding_device,
+                    "worker_id": worker_id,
+                    "batch_limit": batch_limit,
+                    "deadline_seconds": deadline_seconds,
+                },
+                timeout_seconds=deadline_seconds,
             )
-        else:
-            _sleep_unless_stopped(sleep_seconds, lambda: stop)
+            if once:
+                break
+            # Idle backoff lets a serverless Postgres compute suspend between polls.
+            had_work = getattr(result, "claimed", 1) > 0
+            if had_work:
+                sleep_seconds = interval_seconds
+            elif _queue_is_empty(store, idle_interval_seconds, empty_idle_interval_seconds):
+                sleep_seconds = empty_idle_interval_seconds
+            else:
+                sleep_seconds = idle_interval_seconds
+            if wake_file:
+                _sleep_unless_stopped(
+                    sleep_seconds,
+                    lambda: stop or _wake_mtime(wake_file) != wake_baseline,
+                )
+            else:
+                _sleep_unless_stopped(sleep_seconds, lambda: stop)
+    finally:
+        runner.close()
     return 0
 
 

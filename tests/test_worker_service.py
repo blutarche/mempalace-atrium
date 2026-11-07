@@ -6,17 +6,47 @@ import os
 import signal
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import mempalace_atrium.worker_service
+from mempalace_atrium.errors import DeadlineExceeded
+from mempalace_atrium.worker import PersistentIsolatedRunner
 from mempalace_atrium.models import QueueStatus, WorkerRun
 from mempalace_atrium.worker_service import (
+    _VECTORIZERS,
     _run_worker_batch,
     _sleep_unless_stopped,
     _wake_mtime,
     main,
     run_worker,
 )
+
+
+class _FakeRunner:
+    """Stands in for PersistentIsolatedRunner; `handler(request, timeout_seconds)` is each batch."""
+
+    instances: list["_FakeRunner"] = []
+
+    def __init__(self, target, handler=None):
+        self.target = target
+        self.handler = handler
+        self.closed = False
+        self.requests: list[dict] = []
+        _FakeRunner.instances.append(self)
+
+    def run(self, request, *, timeout_seconds):
+        self.requests.append(request)
+        return self.handler(request, timeout_seconds)
+
+    def close(self):
+        self.closed = True
+
+
+def _fake_runner_type(handler):
+    _FakeRunner.instances = []
+    return lambda target: _FakeRunner(target, handler)
 
 
 def _run_one_batch_then_stop(run_result, **overrides):
@@ -38,8 +68,8 @@ def _run_one_batch_then_stop(run_result, **overrides):
         with (
             patch("mempalace_atrium.worker_service.PostgresStore"),
             patch(
-                "mempalace_atrium.worker_service.run_isolated_with_deadline",
-                return_value=run_result,
+                "mempalace_atrium.worker_service.PersistentIsolatedRunner",
+                _fake_runner_type(lambda *_: run_result),
             ),
             patch(
                 "mempalace_atrium.worker_service._sleep_unless_stopped",
@@ -93,7 +123,7 @@ def _run_with_wake_file(
     polls = []
     sleeps: list[float] = []
 
-    def poll(_target, *, timeout_seconds):
+    def poll(_request, timeout_seconds):
         index = len(polls)
         polls.append(index)
         if on_poll is not None:
@@ -112,8 +142,8 @@ def _run_with_wake_file(
         with (
             patch("mempalace_atrium.worker_service.PostgresStore") as store_type,
             patch(
-                "mempalace_atrium.worker_service.run_isolated_with_deadline",
-                side_effect=poll,
+                "mempalace_atrium.worker_service.PersistentIsolatedRunner",
+                _fake_runner_type(poll),
             ),
             patch("mempalace_atrium.worker_service.time.sleep", side_effect=record_sleep),
         ):
@@ -127,20 +157,24 @@ def _run_with_wake_file(
 
 
 class WorkerServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _VECTORIZERS.clear()
+        self.addCleanup(_VECTORIZERS.clear)
+
     def test_worker_runs_each_batch_inside_the_hard_deadline_boundary(self) -> None:
         observed: dict[str, object] = {}
 
-        def run_inline(target, *, timeout_seconds):
+        def run_inline(request, timeout_seconds):
             observed["timeout_seconds"] = timeout_seconds
-            return target()
+            return mempalace_atrium.worker_service._run_worker_batch(**request)
 
         with (
             patch("mempalace_atrium.worker_service.PostgresStore") as store_type,
             patch("mempalace_atrium.worker_service._run_worker_batch") as batch,
             patch(
-                "mempalace_atrium.worker_service.run_isolated_with_deadline",
-                side_effect=run_inline,
-            ) as isolated,
+                "mempalace_atrium.worker_service.PersistentIsolatedRunner",
+                _fake_runner_type(run_inline),
+            ),
         ):
             batch.return_value = WorkerRun(claimed=0, indexed=0, failed=0, quarantined=0)
             result = run_worker(
@@ -160,10 +194,11 @@ class WorkerServiceTests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         store_type.return_value.apply_migrations.assert_called_once_with()
-        isolated.assert_called_once()
+        self.assertEqual(len(_FakeRunner.instances), 1)
+        self.assertTrue(_FakeRunner.instances[0].closed)
         self.assertEqual(observed["timeout_seconds"], 12.5)
         batch.assert_called_once_with(
-            "postgresql://test",
+            dsn="postgresql://test",
             qdrant_url="http://127.0.0.1:6339",
             qdrant_api_key="test-token",
             alias="mempalace-atrium-stage--serving",
@@ -272,6 +307,64 @@ class WorkerServiceTests(unittest.TestCase):
         )
         self.assertEqual(observed["first_vectors"], [[1.0], [2.0]])
         self.assertEqual(observed["second_vectors"], [[3.0]])
+
+    def test_run_worker_reuses_one_vectorizer_across_batches(self) -> None:
+        provider = MagicMock()
+        provider.embed_documents.return_value = [[1.0]]
+        seen: list[object] = []
+
+        def batch(request, _timeout):
+            def run_once(*, limit):
+                seen.append(kwargs["projection_backend"].vectorizer)
+                kwargs["projection_backend"]._embed_texts(["x"])
+                return WorkerRun(claimed=1, indexed=1, failed=0, quarantined=0)
+
+            kwargs: dict = {}
+
+            def make_worker(*_a, **kw):
+                kwargs.update(kw)
+                worker = MagicMock()
+                worker.run_once.side_effect = run_once
+                return worker
+
+            with patch("mempalace_atrium.worker_service.IndexWorker", side_effect=make_worker):
+                return _run_worker_batch(**request)
+
+        kwargs = {
+            "qdrant_url": "http://127.0.0.1:6339",
+            "qdrant_api_key": "test-token",
+            "alias": "a",
+            "embedding_model": "minilm",
+            "embedding_device": "cpu",
+            "worker_id": "w",
+            "interval_seconds": 0.0,
+            "batch_limit": 1,
+            "deadline_seconds": 5.0,
+        }
+        sigs = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        calls = []
+
+        def counted(request, timeout):
+            calls.append(1)
+            if len(calls) >= 3:
+                signal.raise_signal(signal.SIGTERM)
+            return batch(request, timeout)
+
+        try:
+            with (
+                patch("mempalace_atrium.worker_service.PostgresStore"),
+                patch("mempalace_atrium.worker_service.PersistentIsolatedRunner", _fake_runner_type(counted)),
+                patch("mempalace_atrium.worker_service.load_embedding", return_value=provider) as load_model,
+                patch("mempalace_atrium.worker_service.time.sleep"),
+            ):
+                run_worker("postgresql://test", **kwargs)
+        finally:
+            for sig, handler in sigs.items():
+                signal.signal(sig, handler)
+
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(len({id(v) for v in seen}), 1)
+        load_model.assert_called_once_with("minilm", device="cpu")
 
     def test_idle_batch_sleeps_the_idle_interval(self) -> None:
         sleep = _run_one_batch_then_stop(
@@ -593,3 +686,60 @@ class WorkerServiceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+_STATE = {"calls": 0}
+
+
+def _counting_target(*, action: str = "count", sleep: float = 0.0):
+    import time
+
+    _STATE["calls"] += 1
+    if action == "die":
+        os._exit(3)
+    if action == "boom":
+        raise ValueError("bad batch")
+    time.sleep(sleep)
+    return (os.getpid(), _STATE["calls"])
+
+
+class PersistentIsolatedRunnerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.runner = PersistentIsolatedRunner(_counting_target)
+        self.addCleanup(self.runner.close)
+
+    def test_state_persists_across_runs_in_the_same_child(self) -> None:
+        first = self.runner.run({}, timeout_seconds=5.0)
+        second = self.runner.run({}, timeout_seconds=5.0)
+
+        self.assertEqual(first[0], second[0])
+        self.assertNotEqual(first[0], os.getpid())
+        self.assertEqual((first[1], second[1]), (1, 2))
+
+    def test_deadline_kills_the_child_and_the_next_run_uses_a_fresh_one(self) -> None:
+        first = self.runner.run({}, timeout_seconds=5.0)
+
+        with self.assertRaisesRegex(DeadlineExceeded, r"exceeded 0\.300s deadline"):
+            self.runner.run({"sleep": 30.0}, timeout_seconds=0.3)
+        after = self.runner.run({}, timeout_seconds=5.0)
+
+        self.assertNotEqual(first[0], after[0])
+        self.assertEqual(after[1], 1)
+
+    def test_child_errors_surface_as_runtime_errors_and_keep_the_child(self) -> None:
+        first = self.runner.run({}, timeout_seconds=5.0)
+
+        with self.assertRaisesRegex(RuntimeError, "isolated worker failed: ValueError: bad batch"):
+            self.runner.run({"action": "boom"}, timeout_seconds=5.0)
+        after = self.runner.run({}, timeout_seconds=5.0)
+
+        self.assertEqual(first[0], after[0])
+
+    def test_a_child_dying_mid_run_reports_its_exit_code_and_respawns(self) -> None:
+        first = self.runner.run({}, timeout_seconds=5.0)
+
+        with self.assertRaisesRegex(RuntimeError, "isolated worker exited with code 3"):
+            self.runner.run({"action": "die"}, timeout_seconds=5.0)
+        after = self.runner.run({}, timeout_seconds=5.0)
+
+        self.assertNotEqual(first[0], after[0])
