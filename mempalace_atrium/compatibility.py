@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import re
 import threading
 import time
@@ -77,6 +78,8 @@ COMPATIBILITY_TOOL_NAMES = (
     "mempalace_patch_submit",
 )
 
+
+_log = logging.getLogger(__name__)
 
 CURATED_ROOMS = frozenset(
     {"preferences", "feedback", "corrections", "lessons", "gotchas",
@@ -700,6 +703,7 @@ class MCPCompatibilityAdapter:
             # Argument errors never expose SQL, endpoints, or source content.
             return self._error("INVALID_ARGUMENT", str(exc), name)
         except Exception:
+            _log.exception("compatibility tool %s failed", name)
             return self._error("INTERNAL_ERROR", "compatibility operation failed", name)
 
     @staticmethod
