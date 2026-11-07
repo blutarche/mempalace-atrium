@@ -87,12 +87,18 @@ CURATED_ROOMS = frozenset(
 )
 
 
-def _rank_prior(room: str, metadata: Mapping[str, Any]) -> float:
-    # Weights tuned on the private recall eval (2026-11-07): transcript-mined
-    # chunks and raw rooms crowded curated drawers out of the top results.
+_DATED_DRAWER = re.compile(r"\d{4}-\d{2}-\d{2} ")
+
+
+def _rank_prior(room: str, metadata: Mapping[str, Any], content: str = "") -> float:
+    # Weights tuned on the private recall eval (2026-11-07/08): transcript-mined
+    # chunks and raw rooms crowded curated drawers out of the top results, and
+    # curated drawers follow the "YYYY-MM-DD ..." convention.
     prior = 1.0 if room in CURATED_ROOMS else 0.85
     if metadata.get("ingest_mode") or metadata.get("extract_mode"):
         prior *= 0.9
+    if not _DATED_DRAWER.match(content):
+        prior *= 0.95
     return prior
 
 
@@ -808,7 +814,9 @@ class MCPCompatibilityAdapter:
         source_file = _optional_text(arguments, "source_file")
         result = self.api.memory_search(
             query,
-            limit=min(100, max(limit * 4, 40)),
+            # Raw transcript chunks can fill the first 40 semantic hits, leaving
+            # the prior no curated candidates to promote; 100 is the API cap.
+            limit=100,
             filters={
                 key: value
                 for key, value in (("wing", wing), ("room", room), ("source_file", source_file))
@@ -844,7 +852,7 @@ class MCPCompatibilityAdapter:
                     "source": hit.source,
                 }
             )
-        hits.sort(key=lambda h: -h["score"] * _rank_prior(h["room"], h["metadata"]))
+        hits.sort(key=lambda h: -h["score"] * _rank_prior(h["room"], h["metadata"], h["content"]))
         hits = hits[:limit]
         return {
             "query": query,

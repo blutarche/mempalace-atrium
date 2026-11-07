@@ -58,7 +58,7 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_search_ranks_curated_above_close_raw_and_mined_hits(self) -> None:
         def hit(memory_id, room, score, **extra):
-            return SearchHit(memory_id, 1, memory_id, {"room": room, "wing": "w", **extra}, score, 1, "qdrant")
+            return SearchHit(memory_id, 1, f"2026-11-08 {memory_id}", {"room": room, "wing": "w", **extra}, score, 1, "qdrant")
 
         hits = [
             hit("raw", "technical", 0.80),
@@ -66,12 +66,13 @@ class CompatibilityTests(unittest.TestCase):
             hit("curated", "decisions", 0.75),
             hit("far-raw", "technical", 0.99),
         ]
+        hits.append(SearchHit("undated", 1, "undated", {"room": "decisions", "wing": "w"}, 0.76, 1, "qdrant"))
         result = SearchResult(hits, 1, 1, "g", 0.0, False, False)
         with patch.object(self.api, "memory_search", return_value=result) as search:
-            found = self.api.call_tool("mempalace_search", {"query": "q", "limit": 3})
-        self.assertEqual(search.call_args.kwargs["limit"], 40)
+            found = self.api.call_tool("mempalace_search", {"query": "q", "limit": 4})
+        self.assertEqual(search.call_args.kwargs["limit"], 100)
         self.assertEqual(
-            [h["drawer_id"] for h in found["results"]], ["far-raw", "curated", "mined"]
+            [h["drawer_id"] for h in found["results"]], ["far-raw", "curated", "undated", "mined"]
         )
 
     def test_backpressure_returns_retryable_queue_full(self) -> None:
