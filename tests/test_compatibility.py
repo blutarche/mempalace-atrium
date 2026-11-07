@@ -11,6 +11,7 @@ from mempalace_atrium.compatibility import (
     COMPATIBILITY_TOOL_NAMES,
     MEMORY_TOOL_NAMES,
 )
+from mempalace_atrium.models import SearchHit, SearchResult
 from mempalace_atrium.projection import ProjectionManager
 from mempalace_atrium.store import InMemoryPostgres
 
@@ -53,6 +54,24 @@ class CompatibilityTests(unittest.TestCase):
             "mempalace_search", {"query": "filterterm", "source_file": "d.md", "limit": 5}
         )
         self.assertEqual(by_source["count"], 3)
+
+    def test_search_ranks_curated_above_close_raw_and_mined_hits(self) -> None:
+        def hit(memory_id, room, score, **extra):
+            return SearchHit(memory_id, 1, memory_id, {"room": room, "wing": "w", **extra}, score, 1, "qdrant")
+
+        hits = [
+            hit("raw", "technical", 0.80),
+            hit("mined", "decisions", 0.79, ingest_mode="convos"),
+            hit("curated", "decisions", 0.75),
+            hit("far-raw", "technical", 0.99),
+        ]
+        result = SearchResult(hits, 1, 1, "g", 0.0, False, False)
+        with patch.object(self.api, "memory_search", return_value=result) as search:
+            found = self.api.call_tool("mempalace_search", {"query": "q", "limit": 3})
+        self.assertEqual(search.call_args.kwargs["limit"], 40)
+        self.assertEqual(
+            [h["drawer_id"] for h in found["results"]], ["far-raw", "curated", "mined"]
+        )
 
     def test_memory_search_rejects_unknown_filter_key(self) -> None:
         with self.assertRaises(ValueError):

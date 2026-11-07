@@ -78,6 +78,21 @@ COMPATIBILITY_TOOL_NAMES = (
 )
 
 
+CURATED_ROOMS = frozenset(
+    {"preferences", "feedback", "corrections", "lessons", "gotchas",
+     "process", "problems", "decisions", "verified"}
+)
+
+
+def _rank_prior(room: str, metadata: Mapping[str, Any]) -> float:
+    # Weights tuned on the private recall eval (2026-11-07): transcript-mined
+    # chunks and raw rooms crowded curated drawers out of the top results.
+    prior = 1.0 if room in CURATED_ROOMS else 0.85
+    if metadata.get("ingest_mode") or metadata.get("extract_mode"):
+        prior *= 0.9
+    return prior
+
+
 class CompatibilityCallError(ValueError):
     """A stable, client-facing compatibility error."""
 
@@ -787,7 +802,7 @@ class MCPCompatibilityAdapter:
         source_file = _optional_text(arguments, "source_file")
         result = self.api.memory_search(
             query,
-            limit=limit,
+            limit=min(100, max(limit * 4, 40)),
             filters={
                 key: value
                 for key, value in (("wing", wing), ("room", room), ("source_file", source_file))
@@ -823,6 +838,7 @@ class MCPCompatibilityAdapter:
                     "source": hit.source,
                 }
             )
+        hits.sort(key=lambda h: -h["score"] * _rank_prior(h["room"], h["metadata"]))
         hits = hits[:limit]
         return {
             "query": query,
