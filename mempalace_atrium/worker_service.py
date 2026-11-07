@@ -99,7 +99,7 @@ def _queue_is_empty(
     if empty_idle_interval_seconds is None or empty_idle_interval_seconds <= idle_interval_seconds:
         return False
     try:
-        return store.queue_depth().count == 0
+        return store.queue_depth().records == 0
     except Exception:
         return False
 

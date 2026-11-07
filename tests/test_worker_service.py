@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from mempalace_atrium.models import WorkerRun
+from mempalace_atrium.models import QueueStatus, WorkerRun
 from mempalace_atrium.worker_service import (
     _run_worker_batch,
     _sleep_unless_stopped,
@@ -350,7 +350,7 @@ class WorkerServiceTests(unittest.TestCase):
     def test_empty_queue_sleeps_the_empty_idle_interval(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             wake_file = Path(tmp) / "wake"
-            queue_depth = MagicMock(return_value=MagicMock(count=0))
+            queue_depth = MagicMock(return_value=QueueStatus(records=0, bytes=0, oldest_age_seconds=None))
             with patch("mempalace_atrium.worker_service._sleep_unless_stopped") as sleep:
                 sleep.side_effect = lambda *_: signal.raise_signal(signal.SIGTERM)
                 _run_with_wake_file(
@@ -363,7 +363,7 @@ class WorkerServiceTests(unittest.TestCase):
     def test_pending_queue_keeps_the_idle_interval(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             wake_file = Path(tmp) / "wake"
-            queue_depth = MagicMock(return_value=MagicMock(count=2))
+            queue_depth = MagicMock(return_value=QueueStatus(records=2, bytes=0, oldest_age_seconds=None))
             with patch("mempalace_atrium.worker_service._sleep_unless_stopped") as sleep:
                 sleep.side_effect = lambda *_: signal.raise_signal(signal.SIGTERM)
                 _run_with_wake_file(
@@ -412,7 +412,7 @@ class WorkerServiceTests(unittest.TestCase):
             sleeps, polls, _ = _run_with_wake_file(
                 wake_file,
                 run_results=[_EMPTY_BATCH, _EMPTY_BATCH],
-                queue_depth=MagicMock(return_value=MagicMock(count=0)),
+                queue_depth=MagicMock(return_value=QueueStatus(records=0, bytes=0, oldest_age_seconds=None)),
                 sleep_effect=api_commits_a_write,
             )
 
@@ -431,7 +431,7 @@ class WorkerServiceTests(unittest.TestCase):
             sleeps, polls, _ = _run_with_wake_file(
                 wake_file,
                 run_results=[_EMPTY_BATCH, _EMPTY_BATCH],
-                queue_depth=MagicMock(return_value=MagicMock(count=0)),
+                queue_depth=MagicMock(return_value=QueueStatus(records=0, bytes=0, oldest_age_seconds=None)),
                 sleep_effect=api_creates_the_file,
             )
 
@@ -452,7 +452,7 @@ class WorkerServiceTests(unittest.TestCase):
                 wake_file,
                 run_results=[_EMPTY_BATCH, _EMPTY_BATCH],
                 on_poll=api_commits_during_poll,
-                queue_depth=MagicMock(return_value=MagicMock(count=0)),
+                queue_depth=MagicMock(return_value=QueueStatus(records=0, bytes=0, oldest_age_seconds=None)),
             )
 
         self.assertEqual(sleeps, [])
