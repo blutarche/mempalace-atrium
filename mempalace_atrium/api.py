@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 import time
 from dataclasses import asdict, is_dataclass
 from decimal import Decimal
@@ -12,6 +13,9 @@ from .models import normalize_search_filters, SearchHit, SearchResult, SubmitReq
 
 MAX_BATCH_ITEMS = 64
 
+
+
+_CANONICAL_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="atrium-canonical")
 
 class MemoryAPI:
     """Transport-neutral API facade for MCP/HTTP adapters."""
@@ -244,6 +248,20 @@ class MemoryAPI:
             else canonical_scan_budget
         )
         bounded_limit = max(limit, 0)
+        # Canonical lexical search and freshness do not depend on Qdrant, so
+        # they overlap the embedding + cross-region Qdrant round trip.
+        canonical_future = _CANONICAL_POOL.submit(
+            copy_context().run,
+            lambda: (
+                self.store.search_canonical(
+                    query,
+                    limit=bounded_limit,
+                    scan_budget=max(budget, 0),
+                    filters=active_filters,
+                ),
+                self._serving_projection_freshness(),
+            )
+        )
         semantic_available = False
         semantic_failed = False
         if self.semantic_backend is not None:
@@ -276,14 +294,8 @@ class MemoryAPI:
                 scan_budget=max(budget, 0),
                 filters=active_filters,
             )
-        canonical = self.store.search_canonical(
-            query,
-            limit=bounded_limit,
-            scan_budget=max(budget, 0),
-            filters=active_filters,
-        )
-        generation, projection_state, indexed_through, generation_id = (
-            self._serving_projection_freshness()
+        canonical, (generation, projection_state, indexed_through, generation_id) = (
+            canonical_future.result()
         )
 
         merged: dict[tuple[str, int], SearchHit] = {}
