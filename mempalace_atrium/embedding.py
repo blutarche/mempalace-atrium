@@ -36,14 +36,13 @@ CHROMA_MINILM_SPEC = EmbeddingSpec(
     preprocessing_version="chroma-onnx-minilm-meanpool-attention-mask-l2-v1",
 )
 
-# Weights live in the sibling model_quantized.onnx_data file; the digest below
-# covers only the graph file the provider loads (onnx/model_quantized.onnx from
-# onnx-community/embeddinggemma-300m-ONNX), with the provider's q8 build and
-# MRL truncation to 384 dimensions.
+# Digest of onnx/model_quantized.onnx followed by its weights file
+# model_quantized.onnx_data (onnx-community/embeddinggemma-300m-ONNX), so a
+# weights swap changes model_version. Provider's q8 build, MRL-truncated to 384.
 EMBEDDINGGEMMA_SPEC = EmbeddingSpec(
     alias="embeddinggemma",
     model_id="embeddinggemma_300m",
-    artifact_sha256="172efde319fe1542dc41f31be6154910b05b78f7a861c265c4600eec906bd6d8",
+    artifact_sha256="ab45296221ccbdaa228a47c58b59c7ab4f866cb9e3723cb2e56ac9e587351e9c",
     dimension=384,
     preprocessing_version="mempalace-onnx-embeddinggemma-300m-q8-mrl384-l2-v1",
 )
