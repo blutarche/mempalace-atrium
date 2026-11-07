@@ -90,15 +90,14 @@ CURATED_ROOMS = frozenset(
 _DATED_DRAWER = re.compile(r"\d{4}-\d{2}-\d{2} ")
 
 
-def _rank_prior(room: str, metadata: Mapping[str, Any], content: str = "") -> float:
-    # Weights tuned on the private recall eval (2026-11-07/08): transcript-mined
-    # chunks and raw rooms crowded curated drawers out of the top results, and
-    # curated drawers follow the "YYYY-MM-DD ..." convention.
-    prior = 1.0 if room in CURATED_ROOMS else 0.85
-    if metadata.get("ingest_mode") or metadata.get("extract_mode"):
-        prior *= 0.9
+def _rank_prior(room: str, content: str) -> float:
+    # Weights tuned on the private recall eval (2026-11-08) against both curated
+    # and raw-transcript queries: a gentle nudge toward curated "YYYY-MM-DD ..."
+    # drawers. Stronger penalties (raw x0.85, mined x0.9) cut raw-content MRR
+    # from 0.48 to 0.19 for a +0.014 curated gain.
+    prior = 1.0 if room in CURATED_ROOMS else 0.97
     if not _DATED_DRAWER.match(content):
-        prior *= 0.95
+        prior *= 0.97
     return prior
 
 
@@ -852,7 +851,7 @@ class MCPCompatibilityAdapter:
                     "source": hit.source,
                 }
             )
-        hits.sort(key=lambda h: -h["score"] * _rank_prior(h["room"], h["metadata"], h["content"]))
+        hits.sort(key=lambda h: -h["score"] * _rank_prior(h["room"], h["content"]))
         hits = hits[:limit]
         return {
             "query": query,

@@ -56,13 +56,13 @@ class CompatibilityTests(unittest.TestCase):
         )
         self.assertEqual(by_source["count"], 3)
 
-    def test_search_ranks_curated_above_close_raw_and_mined_hits(self) -> None:
+    def test_search_nudges_curated_dated_hits_above_close_raw_hits(self) -> None:
         def hit(memory_id, room, score, **extra):
             return SearchHit(memory_id, 1, f"2026-11-08 {memory_id}", {"room": room, "wing": "w", **extra}, score, 1, "qdrant")
 
         hits = [
-            hit("raw", "technical", 0.80),
-            hit("mined", "decisions", 0.79, ingest_mode="convos"),
+            hit("raw", "technical", 0.77),
+            hit("mined", "decisions", 0.74, ingest_mode="convos"),
             hit("curated", "decisions", 0.75),
             hit("far-raw", "technical", 0.99),
         ]
@@ -72,7 +72,7 @@ class CompatibilityTests(unittest.TestCase):
             found = self.api.call_tool("mempalace_search", {"query": "q", "limit": 4})
         self.assertEqual(search.call_args.kwargs["limit"], 100)
         self.assertEqual(
-            [h["drawer_id"] for h in found["results"]], ["far-raw", "curated", "undated", "mined"]
+            [h["drawer_id"] for h in found["results"]], ["far-raw", "curated", "raw", "mined"]
         )
 
     def test_backpressure_returns_retryable_queue_full(self) -> None:
