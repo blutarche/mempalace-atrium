@@ -1210,6 +1210,7 @@ class StackSliceTests(unittest.TestCase):
         )
         items = store.claim_outbox("qdrant-tombstone-worker", lease_seconds=30.0)
         points = []
+        puts = 0
 
         def opener(request, timeout):
             body = None if request.data is None else json.loads(request.data.decode("utf-8"))
@@ -1218,6 +1219,8 @@ class StackSliceTests(unittest.TestCase):
                     b'{"result":{"aliases":[{"alias_name":"serving","collection_name":"live"}]}}'
                 )
             if request.method == "PUT" and "/points?" in request.full_url:
+                nonlocal puts
+                puts += 1
                 points.extend(body["points"])
             return _FakeHTTPResponse(b"{}")
 
@@ -1229,10 +1232,9 @@ class StackSliceTests(unittest.TestCase):
         )
         backend.apply_outbox_items(items, store, deadline_seconds=1.0)
 
-        self.assertEqual(len(points), 2)
-        self.assertEqual(points[0]["id"], points[1]["id"])
-        self.assertFalse(points[0]["payload"]["tombstone"])
-        self.assertTrue(points[1]["payload"]["tombstone"])
+        self.assertEqual(puts, 1)
+        self.assertEqual(len(points), 1)
+        self.assertTrue(points[0]["payload"]["tombstone"])
 
     def test_qdrant_payload_preserves_metadata_and_projection_identity(self) -> None:
         store = InMemoryPostgres()

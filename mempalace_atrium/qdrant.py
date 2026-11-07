@@ -312,13 +312,21 @@ class QdrantProjectionBackend:
         """
         collection_name = self._serving_collection_name(deadline_seconds=deadline_seconds)
         encoded_collection = quote(collection_name, safe="")
+        # One upsert per batch: each request is a cross-region round trip.
+        # Point ids are per memory, so the last revision of a memory in the
+        # batch (items arrive in canonical order) is the one that must land.
+        points: dict[Any, dict[str, Any]] = {}
         for item in items:
             current = store.get_memory(item.memory_id, revision=item.revision)
             vector = self._embed_texts([current.content])[0]
+            point = self._point_for_record(current, vector)
+            points.pop(point["id"], None)
+            points[point["id"]] = point
+        if points:
             self._request(
                 "PUT",
                 f"/collections/{encoded_collection}/points?wait=true",
-                body={"points": [self._point_for_record(current, vector)]},
+                body={"points": list(points.values())},
                 timeout_seconds=deadline_seconds,
             )
         return collection_name
