@@ -237,7 +237,38 @@ def run_maintenance(dsn: str, *, apply: bool = False, compact: bool = False) -> 
         conn.close()
 
 
+def requeue_outbox(dsn: str, *, after_sequence: int) -> dict[str, Any]:
+    """Replay processed outbox rows after a sequence into a newly promoted generation."""
+    from .postgres import PostgresStore
+
+    counts = PostgresStore(dsn).requeue_outbox_after(after_sequence)
+    return {"after_sequence": after_sequence, **counts}
+
+
+def _requeue_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="maintenance requeue-outbox",
+        description="Set processed projection outbox rows after a sequence back to pending",
+    )
+    parser.add_argument("--dsn", required=True, help="PostgreSQL connection string")
+    parser.add_argument("--after-sequence", type=int, required=True)
+    args = parser.parse_args(argv)
+    if args.after_sequence < 0:
+        parser.error("--after-sequence must be >= 0")
+    try:
+        report = requeue_outbox(args.dsn, after_sequence=args.after_sequence)
+    except Exception:
+        print("requeue failed; connection details and server error were withheld", file=sys.stderr)
+        return 1
+    print(json.dumps(report, sort_keys=True))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == "requeue-outbox":
+        return _requeue_main(arguments[1:])
+    argv = arguments
     parser = argparse.ArgumentParser(
         description="Report or explicitly clean redundant Atrium PostgreSQL storage",
         epilog="Qdrant collections and snapshots are untouched; pruned artifact names are included in the report.",

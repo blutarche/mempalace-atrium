@@ -71,6 +71,15 @@ class IndexWorker:
                     collection_name = state.get("collection_name") if isinstance(state, dict) else None
                     if not isinstance(collection_name, str) or not collection_name:
                         raise RuntimeError("Qdrant serving projection state is missing")
+                    # Checked before claiming so a configuration mismatch fails
+                    # the batch without consuming outbox attempts.
+                    verify_embedding = getattr(
+                        self.projection_backend,
+                        "verify_serving_embedding_version",
+                        None,
+                    )
+                    if callable(verify_embedding):
+                        verify_embedding(state)
                     bind_serving_collection(collection_name)
                 return self._run_once(limit=limit, now=now)
         return self._run_once(limit=limit, now=now)

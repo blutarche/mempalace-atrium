@@ -201,7 +201,7 @@ class WorkerServiceTests(unittest.TestCase):
         with (
             patch("mempalace_atrium.worker_service.PostgresStore"),
             patch("mempalace_atrium.worker_service.IndexWorker") as worker_type,
-            patch("mempalace_atrium.worker_service.load_chroma_minilm") as load_model,
+            patch("mempalace_atrium.worker_service.load_embedding") as load_model,
         ):
             worker_type.return_value.run_once.return_value = WorkerRun(
                 claimed=0, indexed=0, failed=0, quarantined=0
@@ -247,7 +247,7 @@ class WorkerServiceTests(unittest.TestCase):
             patch("mempalace_atrium.worker_service.PostgresStore"),
             patch("mempalace_atrium.worker_service.IndexWorker", side_effect=make_worker),
             patch(
-                "mempalace_atrium.worker_service.load_chroma_minilm",
+                "mempalace_atrium.worker_service.load_embedding",
                 return_value=provider,
             ) as load_model,
         ):
@@ -265,7 +265,7 @@ class WorkerServiceTests(unittest.TestCase):
             )
 
         self.assertEqual(result.claimed, 3)
-        load_model.assert_called_once_with(device="coreml")
+        load_model.assert_called_once_with("minilm", device="coreml")
         self.assertEqual(
             provider.embed_documents.call_args_list,
             [unittest.mock.call(["first", "second"]), unittest.mock.call(["third"])],

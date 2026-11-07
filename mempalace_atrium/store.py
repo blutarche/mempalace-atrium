@@ -613,6 +613,7 @@ class InMemoryPostgres:
                 "checkpoint_source_sequence": candidate.source_sequence,
                 "collection_name": collection_name,
                 "applied_through_sequence": candidate.source_sequence,
+                "embedding_model_version": getattr(candidate, "embedding_model_version", None),
             }
 
     def serving_projection_state(self, alias: str) -> dict[str, Any] | None:
@@ -689,6 +690,25 @@ class InMemoryPostgres:
                     operation.updated_at = timestamp
                     reconciled += 1
         return reconciled
+
+    def requeue_outbox_after(self, after_sequence: int) -> dict[str, int]:
+        """Return processed outbox rows after a sequence to pending for replay."""
+        if after_sequence < 0:
+            raise ValueError("after_sequence cannot be negative")
+        requeued = 0
+        quarantined = 0
+        with self._lock:
+            for item in self._outbox.values():
+                if self._operations[item.operation_id].canonical_sequence <= after_sequence:
+                    continue
+                if item.state == "processed":
+                    item.state = "pending"
+                    item.lease_owner = None
+                    item.lease_until = None
+                    requeued += 1
+                elif item.state == "quarantined":
+                    quarantined += 1
+        return {"requeued": requeued, "quarantined_untouched": quarantined}
 
     def fail_outbox(
         self,

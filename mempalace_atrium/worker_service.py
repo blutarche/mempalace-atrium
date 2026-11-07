@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from .embedding import load_chroma_minilm
+from .embedding import EMBEDDING_SPECS, embedding_spec, load_embedding
 from .postgres import PostgresStore
 from .projection import ProjectionManager
 from .qdrant import (
@@ -19,14 +19,18 @@ from .secret_files import read_owner_secret_file
 from .worker import IndexWorker, run_isolated_with_deadline
 
 
-class _LazyMiniLMVectorizer:
-    def __init__(self, device: str) -> None:
+class _LazyVectorizer:
+    def __init__(self, alias: str, device: str) -> None:
+        self.alias = alias
         self.device = device
+        # The pinned spec is known without loading the model, so the serving
+        # fingerprint can be checked before the expensive load.
+        self.spec = embedding_spec(alias)
         self._provider: Any | None = None
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if self._provider is None:
-            self._provider = load_chroma_minilm(device=self.device)
+            self._provider = load_embedding(self.alias, device=self.device)
         return self._provider.embed_documents(texts)
 
 
@@ -46,8 +50,8 @@ def _run_worker_batch(
     """Build one derived worker runtime inside the killable batch process."""
     store = PostgresStore(dsn)
     vectorizer = None
-    if embedding_model == "minilm":
-        vectorizer = _LazyMiniLMVectorizer(embedding_device)
+    if embedding_model != "deterministic":
+        vectorizer = _LazyVectorizer(embedding_model, embedding_device)
     backend = QdrantProjectionBackend(
         qdrant_url,
         alias=alias,
@@ -179,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--qdrant-api-key-file", required=True)
     parser.add_argument("--alias", default=DEFAULT_ATRIUM_QDRANT_ALIAS)
     parser.add_argument("--collection-prefix", default=DEFAULT_ATRIUM_QDRANT_COLLECTION_PREFIX)
-    parser.add_argument("--embedding-model", choices=("deterministic", "minilm"), default="minilm")
+    parser.add_argument("--embedding-model", choices=("deterministic", *EMBEDDING_SPECS), default="minilm")
     parser.add_argument("--embedding-device", default="coreml")
     parser.add_argument("--worker-id", default="atrium-index-worker")
     parser.add_argument("--interval-seconds", type=float, default=5.0)

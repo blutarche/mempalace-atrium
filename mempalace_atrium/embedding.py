@@ -36,6 +36,32 @@ CHROMA_MINILM_SPEC = EmbeddingSpec(
     preprocessing_version="chroma-onnx-minilm-meanpool-attention-mask-l2-v1",
 )
 
+# Weights live in the sibling model_quantized.onnx_data file; the digest below
+# covers only the graph file the provider loads (onnx/model_quantized.onnx from
+# onnx-community/embeddinggemma-300m-ONNX), with the provider's q8 build and
+# MRL truncation to 384 dimensions.
+EMBEDDINGGEMMA_SPEC = EmbeddingSpec(
+    alias="embeddinggemma",
+    model_id="embeddinggemma_300m",
+    artifact_sha256="172efde319fe1542dc41f31be6154910b05b78f7a861c265c4600eec906bd6d8",
+    dimension=384,
+    preprocessing_version="mempalace-onnx-embeddinggemma-300m-q8-mrl384-l2-v1",
+)
+
+EMBEDDING_SPECS: dict[str, EmbeddingSpec] = {
+    spec.alias: spec for spec in (CHROMA_MINILM_SPEC, EMBEDDINGGEMMA_SPEC)
+}
+
+
+def embedding_spec(alias: str) -> EmbeddingSpec:
+    """Return the pinned spec for a real embedding alias."""
+    try:
+        return EMBEDDING_SPECS[alias]
+    except KeyError:
+        raise EmbeddingConfigurationError(
+            f"unknown embedding model {alias!r}; expected one of {sorted(EMBEDDING_SPECS)}"
+        ) from None
+
 
 class ValidatedEmbeddingProvider:
     """Adapt a Chroma-shaped batch provider to the Qdrant vector contract."""
@@ -92,22 +118,28 @@ class ValidatedEmbeddingProvider:
         return self.embed_documents(text)
 
 
-def load_chroma_minilm(*, device: str = "cpu") -> ValidatedEmbeddingProvider:
-    """Load the existing Chroma-compatible MiniLM provider lazily.
+def load_embedding(alias: str, *, device: str = "cpu") -> ValidatedEmbeddingProvider:
+    """Load a pinned MemPalace embedding provider lazily.
 
     The optional MemPalace dependency owns model download/cache and ONNX
     execution. This project owns the pinned contract and validates every batch
     before it can reach Qdrant.
     """
+    spec = embedding_spec(alias)
     try:
         from mempalace.embedding import get_embedding_function
     except ImportError as exc:
         raise EmbeddingConfigurationError(
-            "real Chroma-compatible MiniLM requires the optional 'embedding' extra"
+            f"real {alias} embeddings require the optional 'embedding' extra"
         ) from exc
-    embedder: Any = get_embedding_function(device=device, model=CHROMA_MINILM_SPEC.alias)
+    embedder: Any = get_embedding_function(device=device, model=spec.alias)
     return ValidatedEmbeddingProvider(
         lambda texts: embedder(texts),
-        dimension=CHROMA_MINILM_SPEC.dimension,
-        spec=CHROMA_MINILM_SPEC,
+        dimension=spec.dimension,
+        spec=spec,
     )
+
+
+def load_chroma_minilm(*, device: str = "cpu") -> ValidatedEmbeddingProvider:
+    """Load the existing Chroma-compatible MiniLM provider."""
+    return load_embedding(CHROMA_MINILM_SPEC.alias, device=device)

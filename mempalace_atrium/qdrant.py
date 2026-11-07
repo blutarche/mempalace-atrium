@@ -36,6 +36,26 @@ class QdrantSnapshotMetadata:
     snapshot_size: int | None = None
 
 
+def verify_embedding_fingerprint(
+    serving_state: Any,
+    expected_model_version: str | None,
+) -> None:
+    """Refuse a vectorizer whose model differs from the serving generation's.
+
+    A null recorded version (legacy generation) or no expected version
+    (deterministic vectors) skips the check.
+    """
+    if expected_model_version is None or not isinstance(serving_state, dict):
+        return
+    recorded = serving_state.get("embedding_model_version")
+    if recorded is not None and recorded != expected_model_version:
+        raise ProjectionValidationError(
+            "serving generation was built with embedding model "
+            f"{recorded!r} but this process is configured for {expected_model_version!r}; "
+            "rebuild a new alias with the configured model or fix the configuration"
+        )
+
+
 class QdrantProjectionBackend:
     """Real Qdrant REST projection adapter.
 
@@ -72,6 +92,14 @@ class QdrantProjectionBackend:
         self.timeout_seconds = timeout_seconds
         self.vectorizer = vectorizer or deterministic_vector
         self._opener = opener
+
+    @property
+    def expected_embedding_model_version(self) -> str | None:
+        spec = getattr(self.vectorizer, "spec", None)
+        return getattr(spec, "model_version", None)
+
+    def verify_serving_embedding_version(self, serving_state: Any) -> None:
+        verify_embedding_fingerprint(serving_state, self.expected_embedding_model_version)
 
     @property
     def name(self) -> str:
@@ -606,6 +634,7 @@ class QdrantProjectionBackend:
         """Rebuild solely from PostgreSQL current records and verify exactly."""
         deadline = self.timeout_seconds if deadline_seconds is None else deadline_seconds
         candidate = projection.build_candidate(store, source_sequence=source_sequence)
+        candidate.embedding_model_version = self.expected_embedding_model_version
         self.write_candidate(candidate, deadline_seconds=deadline)
         self.validate(candidate, deadline_seconds=deadline)
         projection.validate_candidate(candidate, store)

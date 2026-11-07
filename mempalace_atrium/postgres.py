@@ -1165,6 +1165,46 @@ class PostgresStore:
                     return len(operation_ids)
         finally:
             conn.close()
+
+    def requeue_outbox_after(self, after_sequence: int) -> dict[str, int]:
+        """Return processed outbox rows after a sequence to pending for replay.
+
+        Quarantined rows are only counted. Attempt counts are kept.
+        """
+        if after_sequence < 0:
+            raise ValueError("after_sequence cannot be negative")
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE projection_outbox AS p
+                        SET state = 'pending', lease_owner = NULL,
+                            lease_until = NULL, available_at = now()
+                        FROM operations AS o
+                        WHERE p.operation_id = o.operation_id
+                          AND p.state = 'processed'
+                          AND o.canonical_sequence > %s
+                        RETURNING p.operation_id
+                        """,
+                        (after_sequence,),
+                    )
+                    requeued = len(cur.fetchall())
+                    cur.execute(
+                        """
+                        SELECT count(*)
+                        FROM projection_outbox AS p
+                        JOIN operations AS o ON o.operation_id = p.operation_id
+                        WHERE p.state = 'quarantined' AND o.canonical_sequence > %s
+                        """,
+                        (after_sequence,),
+                    )
+                    quarantined = int(cur.fetchone()[0])
+            return {"requeued": requeued, "quarantined_untouched": quarantined}
+        finally:
+            conn.close()
+
     def fail_outbox(
         self,
         item: OutboxItem,
@@ -1448,7 +1488,7 @@ class PostgresStore:
                         """
                         SELECT s.alias, s.checkpoint_generation_id,
                                s.collection_name, s.applied_through_sequence,
-                               g.source_sequence
+                               g.source_sequence, g.embedding_model_version
                         FROM qdrant_projection_state AS s
                         JOIN index_generations AS g
                           ON g.generation_id = s.checkpoint_generation_id
@@ -1465,6 +1505,7 @@ class PostgresStore:
                         "collection_name": row[2],
                         "applied_through_sequence": int(row[3]),
                         "checkpoint_source_sequence": int(row[4]),
+                        "embedding_model_version": row[5],
                     }
         finally:
             conn.close()
