@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import math
 import os
+import ssl
 import tempfile
+import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Mapping, cast
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
 from .errors import ProjectionValidationError, QdrantNotConfigured
@@ -19,6 +22,14 @@ from .hashing import canonical_json
 
 DEFAULT_ATRIUM_QDRANT_ALIAS = "mempalace-atrium--serving"
 DEFAULT_ATRIUM_QDRANT_COLLECTION_PREFIX = "mempalace-atrium--generation"
+_MAX_IDLE_CONNECTIONS = 4
+_STALE_CONNECTION_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    BrokenPipeError,
+    ConnectionResetError,
+)
 
 
 class _QdrantNotFound(RuntimeError):
@@ -92,6 +103,15 @@ class QdrantProjectionBackend:
         self.timeout_seconds = timeout_seconds
         self.vectorizer = vectorizer or deterministic_vector
         self._opener = opener
+        self._use_pool = opener is urlopen
+        self._pool_lock = threading.Lock()
+        self._idle_connections: list[http.client.HTTPConnection] = []
+        self._tls_context: ssl.SSLContext | None = None
+        parts = urlsplit(endpoint)
+        self._scheme = parts.scheme
+        self._netloc_host = parts.hostname
+        self._netloc_port = parts.port
+        self._path_prefix = parts.path
 
     @property
     def expected_embedding_model_version(self) -> str | None:
@@ -148,33 +168,108 @@ class QdrantProjectionBackend:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Api-Key"] = self.api_key
-        request = Request(
-            f"{self.endpoint}{path}",
-            data=data,
-            method=method,
-            headers=headers,
+        timeout = min(
+            self.timeout_seconds,
+            timeout_seconds or self.timeout_seconds,
         )
-        try:
-            with self._opener(
-                request,
-                timeout=min(
-                    self.timeout_seconds,
-                    timeout_seconds or self.timeout_seconds,
-                ),
-            ) as response:
-                raw = response.read()
-        except HTTPError as exc:
-            if exc.code == 404:
-                raise _QdrantNotFound(f"Qdrant request {method} {path} returned 404") from exc
-            raise RuntimeError(f"Qdrant request {method} {path} failed") from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise RuntimeError(f"Qdrant request {method} {path} failed: {exc}") from exc
+        if self._use_pool:
+            raw = self._pooled_request(method, path, data, headers, timeout)
+        else:
+            request = Request(
+                f"{self.endpoint}{path}",
+                data=data,
+                method=method,
+                headers=headers,
+            )
+            try:
+                with self._opener(request, timeout=timeout) as response:
+                    raw = response.read()
+            except HTTPError as exc:
+                if exc.code == 404:
+                    raise _QdrantNotFound(f"Qdrant request {method} {path} returned 404") from exc
+                raise RuntimeError(f"Qdrant request {method} {path} failed") from exc
+            except (URLError, TimeoutError, OSError) as exc:
+                raise RuntimeError(f"Qdrant request {method} {path} failed: {exc}") from exc
         if not raw:
             return {}
         decoded = json.loads(raw.decode("utf-8"))
         if isinstance(decoded, dict) and decoded.get("status") == "error":
             raise RuntimeError(f"Qdrant request {method} {path}: {decoded}")
         return decoded
+
+    def _new_connection(self, timeout: float) -> http.client.HTTPConnection:
+        if self._scheme == "https":
+            if self._tls_context is None:
+                self._tls_context = ssl.create_default_context()
+            return http.client.HTTPSConnection(
+                self._netloc_host, self._netloc_port, timeout=timeout, context=self._tls_context
+            )
+        return http.client.HTTPConnection(self._netloc_host, self._netloc_port, timeout=timeout)
+
+    def _acquire_connection(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        with self._pool_lock:
+            conn = self._idle_connections.pop() if self._idle_connections else None
+        if conn is None:
+            return self._new_connection(timeout), False
+        conn.timeout = timeout
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+        return conn, True
+
+    def _release_connection(self, conn: http.client.HTTPConnection) -> None:
+        with self._pool_lock:
+            if len(self._idle_connections) < _MAX_IDLE_CONNECTIONS:
+                self._idle_connections.append(conn)
+                return
+        conn.close()
+
+    def close(self) -> None:
+        """Close pooled idle connections, best effort."""
+        with self._pool_lock:
+            conns, self._idle_connections = self._idle_connections, []
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _pooled_request(
+        self,
+        method: str,
+        path: str,
+        data: bytes | None,
+        headers: dict[str, str],
+        timeout: float,
+    ) -> bytes:
+        target = f"{self._path_prefix}{path}"
+        for attempt in range(2):
+            conn, reused = self._acquire_connection(timeout)
+            try:
+                conn.request(method, target, body=data, headers=headers)
+                response = conn.getresponse()
+                raw = response.read()
+            except _STALE_CONNECTION_ERRORS as exc:
+                conn.close()
+                if reused and attempt == 0:
+                    continue
+                raise RuntimeError(f"Qdrant request {method} {path} failed: {exc}") from exc
+            except (http.client.HTTPException, TimeoutError, OSError) as exc:
+                conn.close()
+                raise RuntimeError(f"Qdrant request {method} {path} failed: {exc}") from exc
+            except BaseException:
+                conn.close()
+                raise
+            if response.will_close:
+                conn.close()
+            else:
+                self._release_connection(conn)
+            status = response.status
+            if status == 404:
+                raise _QdrantNotFound(f"Qdrant request {method} {path} returned 404")
+            if status >= 300:
+                raise RuntimeError(f"Qdrant request {method} {path} failed")
+            return raw
+        raise AssertionError("unreachable")
 
     def _download_bytes(
         self,
