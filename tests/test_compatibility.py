@@ -11,6 +11,7 @@ from mempalace_atrium.compatibility import (
     COMPATIBILITY_TOOL_NAMES,
     MEMORY_TOOL_NAMES,
 )
+from mempalace_atrium.errors import QueueFull
 from mempalace_atrium.models import SearchHit, SearchResult
 from mempalace_atrium.projection import ProjectionManager
 from mempalace_atrium.store import InMemoryPostgres
@@ -72,6 +73,12 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(
             [h["drawer_id"] for h in found["results"]], ["far-raw", "curated", "mined"]
         )
+
+    def test_backpressure_returns_retryable_queue_full(self) -> None:
+        added = self.api.call_tool("mempalace_add_drawer", {"wing": "w", "room": "r", "content": "c"})
+        with patch.object(self.api, "memory_submit", side_effect=QueueFull("projection outbox age limit reached")):
+            result = self.api.call_tool("mempalace_delete_drawer", {"drawer_id": added["drawer_id"]})
+        self.assertEqual(result["error"]["code"], "QUEUE_FULL")
 
     def test_memory_search_rejects_unknown_filter_key(self) -> None:
         with self.assertRaises(ValueError):

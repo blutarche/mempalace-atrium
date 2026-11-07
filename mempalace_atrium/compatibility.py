@@ -12,7 +12,7 @@ from collections import defaultdict, deque
 from datetime import date, datetime, timezone
 from typing import Any, Mapping
 
-from .errors import MemoryNotFound
+from .errors import MemoryNotFound, QueueFull
 from .filters import filed_at_matches as _filed_at_matches
 from .hashing import canonical_json, content_hash
 
@@ -699,6 +699,8 @@ class MCPCompatibilityAdapter:
             return self._error(exc.code, exc.message, name)
         except MemoryNotFound:
             return self._error("NOT_FOUND", "requested canonical record was not found", name)
+        except QueueFull as exc:
+            return self._error("QUEUE_FULL", f"{exc}; retry after the index catches up", name)
         except (KeyError, TypeError, ValueError) as exc:
             # Argument errors never expose SQL, endpoints, or source content.
             return self._error("INVALID_ARGUMENT", str(exc), name)
