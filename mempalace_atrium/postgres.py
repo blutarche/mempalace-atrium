@@ -1410,8 +1410,12 @@ class PostgresStore:
                         UPDATE index_generations
                         SET validation_status = 'superseded'
                         WHERE validation_status = 'serving' AND generation_id <> %s
+                          AND generation_id = (
+                              SELECT checkpoint_generation_id
+                              FROM qdrant_projection_state WHERE alias = %s
+                          )
                         """,
-                        (candidate.generation_id,),
+                        (candidate.generation_id, alias),
                     )
                     cur.execute(
                         """
@@ -1446,22 +1450,31 @@ class PostgresStore:
         finally:
             conn.close()
 
-    def serving_generation_metadata(self) -> dict[str, Any] | None:
-        """Return the durable metadata for the generation PostgreSQL serves."""
+    def serving_generation_metadata(self, alias: str | None = None) -> dict[str, Any] | None:
+        """Return the durable metadata for the generation PostgreSQL serves.
+
+        With an alias, return that alias's checkpoint generation; without one,
+        the most recently promoted serving generation.
+        """
         conn = self._connect()
         try:
             with conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT generation_id, source_sequence, collection_name,
-                               manifest_hash, snapshot_name, snapshot_checksum,
-                               snapshot_size
-                        FROM index_generations
-                        WHERE validation_status = 'serving'
-                        ORDER BY promoted_at DESC NULLS LAST, generation_id DESC
+                        SELECT g.generation_id, g.source_sequence, g.collection_name,
+                               g.manifest_hash, g.snapshot_name, g.snapshot_checksum,
+                               g.snapshot_size
+                        FROM index_generations g
+                        WHERE g.validation_status = 'serving'
+                          AND (%(alias)s::text IS NULL OR g.generation_id = (
+                              SELECT s.checkpoint_generation_id
+                              FROM qdrant_projection_state s WHERE s.alias = %(alias)s
+                          ))
+                        ORDER BY g.promoted_at DESC NULLS LAST, g.generation_id DESC
                         LIMIT 1
-                        """
+                        """,
+                        {"alias": alias},
                     )
                     row = cur.fetchone()
                     if row is None:

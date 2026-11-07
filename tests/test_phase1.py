@@ -1381,7 +1381,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return 42
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return {
                     "generation_id": "generation-123",
                     "source_sequence": 42,
@@ -1446,7 +1446,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return 42
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return {
                     "generation_id": "generation-123",
                     "source_sequence": 42,
@@ -1493,7 +1493,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return 42
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return {
                     "generation_id": "generation-older",
                     "source_sequence": 41,
@@ -1528,7 +1528,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return 42
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return {
                     "generation_id": "generation-older",
                     "source_sequence": 41,
@@ -1568,7 +1568,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return 42
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return {
                     "generation_id": "generation-123",
                     "source_sequence": 42,
@@ -1617,7 +1617,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return next(self.heads)
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return {
                     "generation_id": "generation-123",
                     "source_sequence": 42,
@@ -1652,7 +1652,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return 42
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return None
 
         def failing_dump(_command, _destination):

@@ -934,3 +934,102 @@ def test_a_failing_after_commit_never_changes_the_submit_result(database, caplog
 def test_a_store_without_after_commit_submits_as_before(database):
     store, _ = database
     assert store.submit(SubmitRequest(operation_id="ac-none", content="plain")).state == "accepted"
+
+
+def _promote_for_alias(store, alias, label):
+    store.submit(SubmitRequest(
+        operation_id=f"alias-op-{label}",
+        memory_id=f"alias-memory-{label}",
+        content=f"alias content {label}",
+        metadata={"room": "verified"},
+    ))
+    candidate = ProjectionManager().build_candidate(store)
+    candidate.collection_name = f"collection-{label}"
+    store.save_generation(candidate)
+    store.mark_generation_validated(candidate)
+    store.mark_generation_promoting(candidate)
+    store.activate_generation_and_projection_state(candidate, alias=alias)
+    return candidate
+
+
+def _statuses(connect):
+    with connect() as conn:
+        return dict(conn.execute("SELECT generation_id, validation_status FROM index_generations").fetchall())
+
+
+def test_promoting_a_second_alias_keeps_the_first_alias_serving(database):
+    store, connect = database
+    live = _promote_for_alias(store, "live-alias", "live")
+    new = _promote_for_alias(store, "new-alias", "new")
+    assert _statuses(connect) == {live.generation_id: "serving", new.generation_id: "serving"}
+    state = store.serving_projection_state("live-alias")
+    assert state is not None and state["checkpoint_generation_id"] == live.generation_id
+    assert store.serving_projection_state("new-alias")["checkpoint_generation_id"] == new.generation_id
+
+
+def test_repromoting_an_alias_supersedes_only_its_own_previous_generation(database):
+    store, connect = database
+    live = _promote_for_alias(store, "live-alias", "live")
+    new = _promote_for_alias(store, "new-alias", "new")
+    live2 = _promote_for_alias(store, "live-alias", "live2")
+    assert _statuses(connect) == {
+        live.generation_id: "superseded",
+        new.generation_id: "serving",
+        live2.generation_id: "serving",
+    }
+    assert store.serving_projection_state("new-alias")["checkpoint_generation_id"] == new.generation_id
+
+
+def test_serving_generation_metadata_follows_the_alias_checkpoint(database):
+    store, _connect = database
+    live = _promote_for_alias(store, "live-alias", "live")
+    new = _promote_for_alias(store, "new-alias", "new")
+    assert store.serving_generation_metadata("live-alias")["generation_id"] == live.generation_id
+    assert store.serving_generation_metadata("new-alias")["generation_id"] == new.generation_id
+    assert store.serving_generation_metadata("unknown-alias") is None
+    assert store.serving_generation_metadata()["generation_id"] == new.generation_id
+
+
+def test_cleanup_keeps_a_generation_checkpointed_by_any_alias(database):
+    from mempalace_atrium.maintenance import run_maintenance
+
+    store, connect = database
+    first = _promote_for_alias(store, "live-alias", "one")
+    second = _promote_for_alias(store, "live-alias", "two")
+    third = _promote_for_alias(store, "live-alias", "three")
+    with connect() as conn:
+        # Point a second alias at the oldest superseded generation.
+        conn.execute(
+            "INSERT INTO qdrant_projection_state (alias, checkpoint_generation_id, collection_name, applied_through_sequence)"
+            " VALUES ('other-alias', %s, 'collection-one', 1)",
+            (first.generation_id,),
+        )
+    dsn = os.environ["ATRIUM_TEST_PG_DSN"]
+    with connect() as conn:
+        schema = conn.execute("SHOW search_path").fetchone()[0].split(",")[0]
+    from psycopg.conninfo import make_conninfo
+
+    run_maintenance(make_conninfo(dsn, options=f"-c search_path={schema}"), apply=True)
+    remaining = _statuses(connect)
+    assert first.generation_id in remaining
+    assert third.generation_id in remaining
+    assert remaining[third.generation_id] == "serving"
+
+
+def _memory_candidate(label, sequence):
+    return type("C", (), {
+        "generation_id": f"gen-{label}",
+        "source_sequence": sequence,
+        "collection_name": f"collection-{label}",
+    })()
+
+
+def test_in_memory_store_keeps_independent_alias_states():
+    store = InMemoryPostgres()
+    store.activate_generation_and_projection_state(_memory_candidate("live", 1), alias="live-alias")
+    store.activate_generation_and_projection_state(_memory_candidate("new", 2), alias="new-alias")
+    assert store.serving_projection_state("live-alias")["checkpoint_generation_id"] == "gen-live"
+    assert store.serving_projection_state("new-alias")["checkpoint_generation_id"] == "gen-new"
+    store.activate_generation_and_projection_state(_memory_candidate("live2", 3), alias="live-alias")
+    assert store.serving_projection_state("live-alias")["checkpoint_generation_id"] == "gen-live2"
+    assert store.serving_projection_state("new-alias")["checkpoint_generation_id"] == "gen-new"

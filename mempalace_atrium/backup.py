@@ -172,7 +172,12 @@ def create_backup(
         generation_metadata = None
         metadata_reader = getattr(store, "serving_generation_metadata", None)
         if callable(metadata_reader):
-            generation_metadata = metadata_reader()
+            backend_alias = getattr(qdrant_backend, "alias", None)
+            generation_metadata = (
+                metadata_reader(alias=backend_alias)
+                if qdrant_backend is not None and isinstance(backend_alias, str)
+                else metadata_reader()
+            )
 
         snapshot_manifest: dict[str, Any] = {
             "qdrant_snapshot_policy": qdrant_snapshot_policy,
