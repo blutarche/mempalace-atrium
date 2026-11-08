@@ -205,6 +205,7 @@ class WorkerServiceTests(unittest.TestCase):
             collection_prefix="mempalace-atrium-stage--generation",
             embedding_model="deterministic",
             embedding_device="cpu",
+            embedding_model_dir=None,
             worker_id="test-worker",
             batch_limit=32,
             deadline_seconds=12.5,
@@ -300,7 +301,7 @@ class WorkerServiceTests(unittest.TestCase):
             )
 
         self.assertEqual(result.claimed, 3)
-        load_model.assert_called_once_with("minilm", device="coreml")
+        load_model.assert_called_once_with("minilm", device="coreml", model_dir=None)
         self.assertEqual(
             provider.embed_documents.call_args_list,
             [unittest.mock.call(["first", "second"]), unittest.mock.call(["third"])],
@@ -364,7 +365,7 @@ class WorkerServiceTests(unittest.TestCase):
 
         self.assertEqual(len(seen), 3)
         self.assertEqual(len({id(v) for v in seen}), 1)
-        load_model.assert_called_once_with("minilm", device="cpu")
+        load_model.assert_called_once_with("minilm", device="cpu", model_dir=None)
 
     def test_idle_batch_sleeps_the_idle_interval(self) -> None:
         sleep = _run_one_batch_then_stop(

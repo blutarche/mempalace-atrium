@@ -110,6 +110,7 @@ def build_api(
     qdrant_api_key: str | None = None,
     embedding_model: str = "deterministic",
     embedding_device: str = "cpu",
+    embedding_model_dir: str | None = None,
     tenant_id: str = "mempalace-atrium",
     environment: str = "unspecified",
     worker_wake_file: str | None = None,
@@ -128,6 +129,8 @@ def build_api(
             pass
     if embedding_model != "deterministic" and embedding_model not in EMBEDDING_SPECS:
         raise ValueError(f"embedding_model must be one of {_EMBEDDING_MODEL_CHOICES}")
+    if embedding_model_dir and embedding_model == "deterministic":
+        raise ValueError("embedding_model_dir requires a real embedding_model")
     semantic_backend = None
     default_embedding_model_version = None
     default_preprocessing_version = None
@@ -145,7 +148,9 @@ def build_api(
             verify_embedding_fingerprint(
                 serving_state, embedding_spec(embedding_model).model_version
             )
-            vectorizer = load_embedding(embedding_model, device=embedding_device)
+            vectorizer = load_embedding(
+                embedding_model, device=embedding_device, model_dir=embedding_model_dir
+            )
             default_embedding_model_version = vectorizer.spec.model_version
             default_preprocessing_version = vectorizer.spec.preprocessing_version
         semantic_backend = QdrantProjectionBackend(
@@ -310,6 +315,10 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("MEMPALACE_ATRIUM_EMBEDDING_DEVICE", "cpu"),
     )
     parser.add_argument(
+        "--embedding-model-dir",
+        default=os.environ.get("MEMPALACE_ATRIUM_EMBEDDING_MODEL_DIR") or None,
+    )
+    parser.add_argument(
         "--worker-wake-file",
         default=os.environ.get("MEMPALACE_ATRIUM_WORKER_WAKE_FILE"),
     )
@@ -347,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
         qdrant_api_key=qdrant_api_key,
         embedding_model=args.embedding_model,
         embedding_device=args.embedding_device,
+        embedding_model_dir=args.embedding_model_dir,
         tenant_id=args.tenant_id,
         environment=args.environment,
         worker_wake_file=args.worker_wake_file,

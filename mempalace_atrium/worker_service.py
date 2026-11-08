@@ -20,9 +20,10 @@ from .worker import IndexWorker, PersistentIsolatedRunner
 
 
 class _LazyVectorizer:
-    def __init__(self, alias: str, device: str) -> None:
+    def __init__(self, alias: str, device: str, model_dir: str | None = None) -> None:
         self.alias = alias
         self.device = device
+        self.model_dir = model_dir
         # The pinned spec is known without loading the model, so the serving
         # fingerprint can be checked before the expensive load.
         self.spec = embedding_spec(alias)
@@ -30,13 +31,15 @@ class _LazyVectorizer:
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if self._provider is None:
-            self._provider = load_embedding(self.alias, device=self.device)
+            self._provider = load_embedding(
+                self.alias, device=self.device, model_dir=self.model_dir
+            )
         return self._provider.embed_documents(texts)
 
 
 # Per-child state: the forked batch child keeps the loaded model across batches.
 # The parent never calls _run_worker_batch, so it never holds a model.
-_VECTORIZERS: dict[tuple[str, str], _LazyVectorizer] = {}
+_VECTORIZERS: dict[tuple[str, str, str | None], _LazyVectorizer] = {}
 
 
 def _run_worker_batch(
@@ -51,15 +54,18 @@ def _run_worker_batch(
     worker_id: str,
     batch_limit: int,
     deadline_seconds: float,
+    embedding_model_dir: str | None = None,
 ):
     """Build one derived worker runtime inside the killable batch process."""
     store = PostgresStore(dsn)
     vectorizer = None
     if embedding_model != "deterministic":
-        key = (embedding_model, embedding_device)
+        key = (embedding_model, embedding_device, embedding_model_dir)
         vectorizer = _VECTORIZERS.get(key)
         if vectorizer is None:
-            vectorizer = _VECTORIZERS[key] = _LazyVectorizer(embedding_model, embedding_device)
+            vectorizer = _VECTORIZERS[key] = _LazyVectorizer(
+                embedding_model, embedding_device, embedding_model_dir
+            )
     backend = QdrantProjectionBackend(
         qdrant_url,
         alias=alias,
@@ -129,6 +135,7 @@ def run_worker(
     idle_interval_seconds: float | None = None,
     empty_idle_interval_seconds: float | None = None,
     wake_file: str | None = None,
+    embedding_model_dir: str | None = None,
 ) -> int:
     # Migrations run before the child loop so a timed-out child never owns
     # schema state. The actual PostgreSQL/Qdrant/embedding runtime is built in
@@ -160,6 +167,7 @@ def run_worker(
                     "collection_prefix": collection_prefix,
                     "embedding_model": embedding_model,
                     "embedding_device": embedding_device,
+                    "embedding_model_dir": embedding_model_dir,
                     "worker_id": worker_id,
                     "batch_limit": batch_limit,
                     "deadline_seconds": deadline_seconds,
@@ -197,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--collection-prefix", default=DEFAULT_ATRIUM_QDRANT_COLLECTION_PREFIX)
     parser.add_argument("--embedding-model", choices=("deterministic", *EMBEDDING_SPECS), default="minilm")
     parser.add_argument("--embedding-device", default="coreml")
+    parser.add_argument("--embedding-model-dir")
     parser.add_argument("--worker-id", default="atrium-index-worker")
     parser.add_argument("--interval-seconds", type=float, default=5.0)
     parser.add_argument("--idle-interval-seconds", type=float, default=None)
@@ -206,6 +215,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deadline-seconds", type=float, default=60.0)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
+    if args.embedding_model_dir and args.embedding_model == "deterministic":
+        parser.error("--embedding-model-dir requires a real --embedding-model")
     if args.idle_interval_seconds is not None:
         if args.idle_interval_seconds <= 0:
             parser.error("--idle-interval-seconds must be greater than 0")
@@ -247,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
         idle_interval_seconds=args.idle_interval_seconds,
         empty_idle_interval_seconds=args.empty_idle_interval_seconds,
         wake_file=args.wake_file,
+        embedding_model_dir=args.embedding_model_dir,
     )
 
 

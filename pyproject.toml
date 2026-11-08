@@ -22,6 +22,8 @@ postgres = ["psycopg[binary]>=3.2,<4"]
 qdrant = ["qdrant-client>=1.9,<2"]
 dev = ["pytest>=8,<9"]
 embedding = ["mempalace>=3.9,<4"]
+# Only scripts/build_patched_embeddinggemma.py needs this; the runtime does not.
+model-build = ["onnx>=1.17,<2"]
 
 [tool.setuptools.packages.find]
 include = ["mempalace_atrium*"]
