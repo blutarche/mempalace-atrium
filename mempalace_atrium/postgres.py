@@ -508,6 +508,24 @@ class PostgresStore:
         finally:
             conn.close()
 
+    def current_versions(self, memory_ids: list[str]) -> dict[str, tuple[int, int, bool, str]]:
+        if not memory_ids:
+            return {}
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT memory_id, revision, canonical_sequence, tombstone, content_hash
+                        FROM memory_current_full WHERE memory_id = ANY(%s)
+                        """,
+                        (list(dict.fromkeys(memory_ids)),),
+                    )
+                    return {row[0]: (row[1], row[2], row[3], row[4]) for row in cur.fetchall()}
+        finally:
+            conn.close()
+
     def current_records(self, watermark: int | None = None) -> list[MemoryRecord]:
         conn = self._connect()
         try:

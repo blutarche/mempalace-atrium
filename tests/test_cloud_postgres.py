@@ -203,6 +203,30 @@ def test_semantic_candidates_are_checked_in_one_batch():
         assert api._current_semantic_hits(hits) == [hits[0]]
 
 
+def test_semantic_candidates_drop_stale_tombstoned_superseded_and_mismatched_hits():
+    store = InMemoryPostgres()
+    for name in ("ok", "super", "gone", "badhash", "badseq"):
+        store.submit(SubmitRequest(operation_id=f"op-{name}", memory_id=name, content=f"content-{name}"))
+    records = {n: store.get_memory(n) for n in ("ok", "super", "gone", "badhash", "badseq")}
+
+    def hit(name, **over):
+        r = records[name]
+        fields = dict(content=r.content, revision=r.revision, sequence=r.canonical_sequence)
+        fields.update(over)
+        return SearchHit(r.memory_id, fields["revision"], fields["content"], r.metadata, 1.0, fields["sequence"], "qdrant")
+
+    hits = [
+        hit("ok"), hit("super"), hit("gone"), hit("badhash", content="other"),
+        hit("badseq", sequence=records["badseq"].canonical_sequence + 99),
+        SearchHit("unknown", 1, "x", {}, 1.0, 1, "qdrant"),
+    ]
+    store.submit(SubmitRequest(operation_id="change", memory_id="super", content="new", expected_revision=1))
+    store.submit(SubmitRequest(operation_id="delete", memory_id="gone", content="", tombstone=True, expected_revision=1))
+    api = MemoryAPI(store, ProjectionManager())
+    with patch.object(store, "get_memories", side_effect=AssertionError("full row read")):
+        assert api._current_semantic_hits(hits) == [hits[0]]
+
+
 def test_qdrant_outage_finds_old_canonical_matches_beyond_the_scan_budget(database):
     store, _connect = database
     target = store.submit(SubmitRequest(operation_id="old-target", content="saffron fallback"))
@@ -574,6 +598,8 @@ def test_head_reads_over_revisions_and_tombstones_match_the_in_memory_contract(d
         _record_view(r) for r in fake.current_records(watermark=3)]
     assert {k: _record_view(v) for k, v in store.get_memories(ids).items()} == {
         k: _record_view(v) for k, v in fake.get_memories(ids).items()}
+    assert store.current_versions(ids) == fake.current_versions(ids)
+    assert store.current_versions([]) == fake.current_versions([]) == {}
     assert _record_view(store.get_memory("alpha", revision=1)) == _record_view(fake.get_memory("alpha", revision=1))
     assert _record_view(store.get_memory("beta")) == _record_view(fake.get_memory("beta"))
     assert store.compatibility_summary() == fake.compatibility_summary()

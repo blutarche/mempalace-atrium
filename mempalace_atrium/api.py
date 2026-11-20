@@ -369,24 +369,23 @@ class MemoryAPI:
         )
 
     def _current_semantic_hits(self, hits: list[SearchHit]) -> list[SearchHit]:
-        """Keep only semantic results that exactly match canonical current state.
+        """Keep only semantic results whose revision, sequence, and content hash are still canonical-current.
 
-        Qdrant is derived and may be behind PostgreSQL. A matching Qdrant point
-        ID is insufficient because a later canonical revision can supersede or
-        tombstone the same memory while the worker is catching up.
+        Qdrant is derived and may be behind PostgreSQL; (memory_id, revision) rows are immutable, so a
+        matching revision and sequence implies identical metadata.
         """
         current_hits: list[SearchHit] = []
-        records = self.store.get_memories([hit.memory_id for hit in hits])
+        versions = self.store.current_versions([hit.memory_id for hit in hits])
         for hit in hits:
-            record = records.get(hit.memory_id)
-            if record is None:
+            version = versions.get(hit.memory_id)
+            if version is None:
                 continue
+            revision, sequence, tombstone, digest = version
             if (
-                record.tombstone
-                or record.revision != hit.revision
-                or record.canonical_sequence != hit.canonical_sequence
-                or record.content_hash != content_hash(hit.content)
-                or dict(record.metadata) != dict(hit.metadata)
+                tombstone
+                or revision != hit.revision
+                or sequence != hit.canonical_sequence
+                or digest != content_hash(hit.content)
             ):
                 continue
             current_hits.append(hit)

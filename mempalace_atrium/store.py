@@ -355,6 +355,14 @@ class InMemoryPostgres:
         with self._lock:
             return {key: self._current[key] for key in memory_ids if key in self._current}
 
+    def current_versions(self, memory_ids: list[str]) -> dict[str, tuple[int, int, bool, str]]:
+        with self._lock:
+            return {
+                key: (r.revision, r.canonical_sequence, r.tombstone, r.content_hash)
+                for key in memory_ids
+                if (r := self._current.get(key)) is not None
+            }
+
     def compatibility_summary(self) -> tuple[int, dict[str, int], dict[str, dict[str, int]]]:
         with self._lock:
             wings: dict[str, int] = {}
