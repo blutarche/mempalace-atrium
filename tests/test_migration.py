@@ -130,6 +130,41 @@ class MigrationTests(unittest.TestCase):
             with self.assertRaises(MigrationError):
                 import_export(artifact.directory, InMemoryPostgres(), disposition_report_path=report_path)
 
+    def test_reimport_clears_record_copy_only_for_proven_accepted_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifact = export_chroma(self.make_chroma_fixture(root, incomplete=True), root / "export")
+            report_path = self.write_disposition_report(artifact, root / "disposition.json")
+            export_sha256 = artifact.manifest["source_sha256"]
+            store = InMemoryPostgres()
+
+            import_export(artifact.directory, store, disposition_report_path=report_path)
+            first = {item["source_row_id"]: item for item in store.migration_dispositions(export_sha256)}
+            self.assertTrue(first["1"]["record"])
+            self.assertTrue(first["2"]["record"])
+
+            second = import_export(artifact.directory, store, disposition_report_path=report_path)
+            self.assertEqual(second["replayed"], 1)
+            reimported = {item["source_row_id"]: item for item in store.migration_dispositions(export_sha256)}
+            self.assertEqual(reimported["1"]["disposition"], "accept")
+            self.assertEqual(reimported["1"]["record"], {})
+            self.assertEqual(reimported["2"]["disposition"], "quarantine")
+            self.assertEqual(reimported["2"]["record"], first["2"]["record"])
+            for key in ("memory_id", "reasons", "evidence", "report_sha256", "policy_version"):
+                self.assertEqual(reimported["1"][key], first["1"][key])
+
+            # drawer-1 exists, but not through this row's import operation.
+            other_export = "e" * 64
+            store.record_migration_disposition(
+                export_sha256=other_export, report_sha256="f" * 64, policy_version=2,
+                source_row_id="1", memory_id="drawer-1", disposition="accept",
+                reasons=[], evidence={}, record={"copy": "unproven"},
+            )
+            self.assertEqual(store.migration_dispositions(other_export)[0]["record"], {"copy": "unproven"})
+
+            parity = parity_report(artifact.directory, store, disposition_report_path=report_path)
+            self.assertTrue(parity["canonical_ok"], parity)
+
     def test_export_reports_chunk_discrepancy_without_silent_drop(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

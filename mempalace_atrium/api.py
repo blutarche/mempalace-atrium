@@ -1,18 +1,21 @@
 from __future__ import annotations
 
-from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 import time
 from dataclasses import asdict, is_dataclass
 from decimal import Decimal
 from typing import Any, Mapping
 
-from .errors import MemoryNotFound
 from .hashing import content_hash
-from .models import SearchHit, SearchResult, SubmitRequest
+from .models import normalize_search_filters, SearchHit, SearchResult, SubmitRequest
 
 
 MAX_BATCH_ITEMS = 64
 
+
+
+_CANONICAL_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="atrium-canonical")
 
 class MemoryAPI:
     """Transport-neutral API facade for MCP/HTTP adapters."""
@@ -229,7 +232,9 @@ class MemoryAPI:
         minimum_sequence: int | None = None,
         wait_seconds: float = 0.0,
         canonical_scan_budget: int | None = None,
+        filters: Mapping[str, str] | None = None,
     ) -> SearchResult:
+        active_filters = normalize_search_filters(filters)
         if wait_seconds < 0:
             raise ValueError("wait_seconds cannot be negative")
         # This spike has no background scheduler to await. A caller receives a
@@ -243,13 +248,31 @@ class MemoryAPI:
             else canonical_scan_budget
         )
         bounded_limit = max(limit, 0)
+        # Canonical lexical search and freshness do not depend on Qdrant, so
+        # they overlap the embedding + cross-region Qdrant round trip.
+        canonical_future = _CANONICAL_POOL.submit(
+            copy_context().run,
+            lambda: (
+                self.store.search_canonical(
+                    query,
+                    limit=bounded_limit,
+                    scan_budget=max(budget, 0),
+                    filters=active_filters,
+                ),
+                self._serving_projection_freshness(),
+            )
+        )
         semantic_available = False
         semantic_failed = False
         if self.semantic_backend is not None:
             try:
                 projected = self._current_semantic_hits(
                     _semantic_hits(
-                        self.semantic_backend.search(query, limit=bounded_limit)
+                        self.semantic_backend.search(
+                            query,
+                            limit=bounded_limit,
+                            **({"filters": active_filters} if active_filters else {}),
+                        )
                     )
                 )
                 semantic_available = True
@@ -261,6 +284,7 @@ class MemoryAPI:
                     query,
                     limit=bounded_limit,
                     scan_budget=max(budget, 0),
+                    filters=active_filters,
                 )
                 semantic_failed = True
         else:
@@ -268,14 +292,10 @@ class MemoryAPI:
                 query,
                 limit=bounded_limit,
                 scan_budget=max(budget, 0),
+                filters=active_filters,
             )
-        canonical = self.store.search_canonical(
-            query,
-            limit=bounded_limit,
-            scan_budget=max(budget, 0),
-        )
-        generation, projection_state, indexed_through, generation_id = (
-            self._serving_projection_freshness()
+        canonical, (generation, projection_state, indexed_through, generation_id) = (
+            canonical_future.result()
         )
 
         merged: dict[tuple[str, int], SearchHit] = {}
@@ -349,24 +369,23 @@ class MemoryAPI:
         )
 
     def _current_semantic_hits(self, hits: list[SearchHit]) -> list[SearchHit]:
-        """Keep only semantic results that exactly match canonical current state.
+        """Keep only semantic results whose revision, sequence, and content hash are still canonical-current.
 
-        Qdrant is derived and may be behind PostgreSQL. A matching Qdrant point
-        ID is insufficient because a later canonical revision can supersede or
-        tombstone the same memory while the worker is catching up.
+        Qdrant is derived and may be behind PostgreSQL; (memory_id, revision) rows are immutable, so a
+        matching revision and sequence implies identical metadata.
         """
         current_hits: list[SearchHit] = []
+        versions = self.store.current_versions([hit.memory_id for hit in hits])
         for hit in hits:
-            try:
-                record = self.store.get_memory(hit.memory_id)
-            except MemoryNotFound:
+            version = versions.get(hit.memory_id)
+            if version is None:
                 continue
+            revision, sequence, tombstone, digest = version
             if (
-                record.tombstone
-                or record.revision != hit.revision
-                or record.canonical_sequence != hit.canonical_sequence
-                or record.content_hash != content_hash(hit.content)
-                or dict(record.metadata) != dict(hit.metadata)
+                tombstone
+                or revision != hit.revision
+                or sequence != hit.canonical_sequence
+                or digest != content_hash(hit.content)
             ):
                 continue
             current_hits.append(hit)

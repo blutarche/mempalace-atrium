@@ -5,7 +5,8 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable
+from datetime import datetime
+from typing import Any, Callable, Mapping
 
 from .errors import (
     AmbiguousResponse,
@@ -15,6 +16,7 @@ from .errors import (
     OperationConflict,
     QueueFull,
 )
+from .filters import filed_at_matches
 from .hashing import canonical_json, content_hash, payload_hash
 from .models import (
     MemoryRecord,
@@ -349,12 +351,116 @@ class InMemoryPostgres:
                 key=lambda record: (record.canonical_sequence, record.memory_id),
             )
 
+    def get_memories(self, memory_ids: list[str]) -> dict[str, MemoryRecord]:
+        with self._lock:
+            return {key: self._current[key] for key in memory_ids if key in self._current}
+
+    def current_versions(self, memory_ids: list[str]) -> dict[str, tuple[int, int, bool, str]]:
+        with self._lock:
+            return {
+                key: (r.revision, r.canonical_sequence, r.tombstone, r.content_hash)
+                for key in memory_ids
+                if (r := self._current.get(key)) is not None
+            }
+
+    def compatibility_summary(self) -> tuple[int, dict[str, int], dict[str, dict[str, int]]]:
+        with self._lock:
+            wings: dict[str, int] = {}
+            taxonomy: dict[str, dict[str, int]] = {}
+            total = 0
+            for record in self._current.values():
+                if record.tombstone:
+                    continue
+                metadata = dict(record.metadata)
+                wing = str(metadata.get("wing") or "unknown")
+                room = str(metadata.get("room") or "unknown")
+                total += 1
+                wings[wing] = wings.get(wing, 0) + 1
+                rooms = taxonomy.setdefault(wing, {})
+                rooms[room] = rooms.get(room, 0) + 1
+            return total, dict(sorted(wings.items())), {
+                wing: dict(sorted(rooms.items())) for wing, rooms in sorted(taxonomy.items())
+            }
+
+    def compatibility_rooms(self, wing: str | None = None) -> dict[str, int]:
+        with self._lock:
+            rooms: dict[str, int] = {}
+            for record in self._current.values():
+                if record.tombstone:
+                    continue
+                metadata = dict(record.metadata)
+                if wing and metadata.get("wing") != wing:
+                    continue
+                room = str(metadata.get("room") or "unknown")
+                rooms[room] = rooms.get(room, 0) + 1
+            return dict(sorted(rooms.items()))
+
+    def compatibility_list_records(
+        self,
+        *,
+        wing: str | None = None,
+        room: str | None = None,
+        source_file: str | None = None,
+        since: datetime | None = None,
+        before: datetime | None = None,
+        content_digest: str | None = None,
+        agent: str | None = None,
+        diary_order: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[MemoryRecord], int]:
+        with self._lock:
+            matches = []
+            for record in self._current.values():
+                if record.tombstone:
+                    continue
+                metadata = dict(record.metadata)
+                if wing and metadata.get("wing") != wing:
+                    continue
+                if room and metadata.get("room") != room:
+                    continue
+                if source_file and metadata.get("source_file") != source_file:
+                    continue
+                if content_digest is not None and record.content_hash != content_digest:
+                    continue
+                if agent is not None and str(metadata.get("agent", "")).lower() != agent:
+                    continue
+                if not filed_at_matches(metadata.get("filed_at"), since, before):
+                    continue
+                matches.append(record)
+            order = (lambda item: (dict(item.metadata).get("filed_at", ""), item.canonical_sequence)) if diary_order else (lambda item: (item.canonical_sequence, item.memory_id))
+            matches.sort(key=order, reverse=True)
+            total = len(matches)
+            if limit is not None:
+                matches = matches[offset : offset + limit]
+            return matches, total
+
+    def compatibility_graph_counts(self) -> list[tuple[Any, Any, Any, int]]:
+        with self._lock:
+            groups: dict[tuple[str, str, str], int] = {}
+            for record in self._current.values():
+                metadata = dict(record.metadata)
+                if record.tombstone or not metadata.get("wing") or not metadata.get("room"):
+                    continue
+                key = (str(metadata["wing"]), str(metadata["room"]), str(metadata.get("hall") or ""))
+                groups[key] = groups.get(key, 0) + 1
+            return [(wing, room, hall, count) for (wing, room, hall), count in groups.items()]
+
+    def compatibility_find_content_hash(self, digest: str) -> MemoryRecord | None:
+        with self._lock:
+            matches = [
+                record for record in self._current.values()
+                if not record.tombstone and record.content_hash == digest
+            ]
+            return min(matches, key=lambda record: (record.canonical_sequence, record.memory_id), default=None)
+
     def search_canonical(
         self,
         query: str,
         *,
         limit: int = 10,
         scan_budget: int = 100,
+        filters: Mapping[str, str] | None = None,
     ) -> list:
         """Bounded lexical fallback over current canonical heads.
 
@@ -366,10 +472,17 @@ class InMemoryPostgres:
         if limit <= 0 or scan_budget <= 0:
             self._last_scan_count = 0
             return []
+        from .models import metadata_matches, normalize_search_filters
+
+        active_filters = normalize_search_filters(filters)
         terms = [term for term in query.casefold().split() if term]
         with self._lock:
             records = sorted(
-                self._current.values(),
+                (
+                    record
+                    for record in self._current.values()
+                    if metadata_matches(record.metadata, active_filters)
+                ),
                 key=lambda record: (record.canonical_sequence, record.memory_id),
                 reverse=True,
             )
@@ -508,6 +621,7 @@ class InMemoryPostgres:
                 "checkpoint_source_sequence": candidate.source_sequence,
                 "collection_name": collection_name,
                 "applied_through_sequence": candidate.source_sequence,
+                "embedding_model_version": getattr(candidate, "embedding_model_version", None),
             }
 
     def serving_projection_state(self, alias: str) -> dict[str, Any] | None:
@@ -584,6 +698,25 @@ class InMemoryPostgres:
                     operation.updated_at = timestamp
                     reconciled += 1
         return reconciled
+
+    def requeue_outbox_after(self, after_sequence: int) -> dict[str, int]:
+        """Return processed outbox rows after a sequence to pending for replay."""
+        if after_sequence < 0:
+            raise ValueError("after_sequence cannot be negative")
+        requeued = 0
+        quarantined = 0
+        with self._lock:
+            for item in self._outbox.values():
+                if self._operations[item.operation_id].canonical_sequence <= after_sequence:
+                    continue
+                if item.state == "processed":
+                    item.state = "pending"
+                    item.lease_owner = None
+                    item.lease_until = None
+                    requeued += 1
+                elif item.state == "quarantined":
+                    quarantined += 1
+        return {"requeued": requeued, "quarantined_untouched": quarantined}
 
     def fail_outbox(
         self,
@@ -693,21 +826,39 @@ class InMemoryPostgres:
             ]
         )
 
+    def _import_proven_locked(self, export_sha256: str, source_row_id: str, memory_id: Any) -> bool:
+        from .migration import import_operation_id
+
+        if memory_id is None:
+            return False
+        operation_id = import_operation_id(export_sha256, source_row_id, memory_id)
+        operation = self._operations.get(operation_id)
+        if operation is None or operation.memory_id != memory_id:
+            return False
+        revision = self._revisions.get((operation.memory_id, operation.revision))
+        return revision is not None and revision.operation_id == operation_id
+
     def record_migration_dispositions(self, entries: list[dict[str, Any]]) -> None:
         with self._lock:
             for entry in entries:
                 export_sha256 = str(entry["export_sha256"])
                 source_row_id = str(entry["source_row_id"])
+                disposition = str(entry["disposition"])
+                record = dict(entry.get("record") or {})
+                if disposition == "accept" and self._import_proven_locked(
+                    export_sha256, source_row_id, entry.get("memory_id")
+                ):
+                    record = {}
                 self._migration_dispositions[(export_sha256, source_row_id)] = {
                     "export_sha256": export_sha256,
                     "report_sha256": str(entry["report_sha256"]),
                     "policy_version": int(entry["policy_version"]),
                     "source_row_id": source_row_id,
                     "memory_id": entry.get("memory_id"),
-                    "disposition": str(entry["disposition"]),
+                    "disposition": disposition,
                     "reasons": list(entry.get("reasons") or []),
                     "evidence": dict(entry.get("evidence") or {}),
-                    "record": dict(entry.get("record") or {}),
+                    "record": record,
                 }
 
     def migration_dispositions(self, export_sha256: str) -> list[dict[str, object]]:

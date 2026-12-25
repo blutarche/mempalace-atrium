@@ -4,7 +4,7 @@ import argparse
 import json
 from typing import Any
 
-from .embedding import load_chroma_minilm
+from .embedding import EMBEDDING_SPECS, load_embedding
 from .postgres import PostgresStore
 from .projection import ProjectionManager
 from .qdrant import (
@@ -30,8 +30,8 @@ def rebuild_from_canonical(
     store = PostgresStore(dsn)
     store.apply_migrations()
     vectorizer = None
-    if embedding_model == "minilm":
-        vectorizer = load_chroma_minilm(device=embedding_device)
+    if embedding_model != "deterministic":
+        vectorizer = load_embedding(embedding_model, device=embedding_device)
     backend = QdrantProjectionBackend(
         qdrant_url,
         alias=alias,
@@ -70,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_ATRIUM_QDRANT_COLLECTION_PREFIX,
     )
     parser.add_argument(
-        "--embedding-model", choices=("deterministic", "minilm"), default="minilm"
+        "--embedding-model", choices=("deterministic", *EMBEDDING_SPECS), default="minilm"
     )
     parser.add_argument("--embedding-device", default="coreml")
     parser.add_argument("--deadline-seconds", type=float, default=900.0)

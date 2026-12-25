@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 from decimal import Decimal
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1210,6 +1210,7 @@ class StackSliceTests(unittest.TestCase):
         )
         items = store.claim_outbox("qdrant-tombstone-worker", lease_seconds=30.0)
         points = []
+        puts = 0
 
         def opener(request, timeout):
             body = None if request.data is None else json.loads(request.data.decode("utf-8"))
@@ -1218,6 +1219,8 @@ class StackSliceTests(unittest.TestCase):
                     b'{"result":{"aliases":[{"alias_name":"serving","collection_name":"live"}]}}'
                 )
             if request.method == "PUT" and "/points?" in request.full_url:
+                nonlocal puts
+                puts += 1
                 points.extend(body["points"])
             return _FakeHTTPResponse(b"{}")
 
@@ -1229,10 +1232,9 @@ class StackSliceTests(unittest.TestCase):
         )
         backend.apply_outbox_items(items, store, deadline_seconds=1.0)
 
-        self.assertEqual(len(points), 2)
-        self.assertEqual(points[0]["id"], points[1]["id"])
-        self.assertFalse(points[0]["payload"]["tombstone"])
-        self.assertTrue(points[1]["payload"]["tombstone"])
+        self.assertEqual(puts, 1)
+        self.assertEqual(len(points), 1)
+        self.assertTrue(points[0]["payload"]["tombstone"])
 
     def test_qdrant_payload_preserves_metadata_and_projection_identity(self) -> None:
         store = InMemoryPostgres()
@@ -1270,6 +1272,76 @@ class StackSliceTests(unittest.TestCase):
         self.assertEqual(payload["preprocessing_version"], "prep-v2")
         self.assertEqual(entry["metadata"], {"source": "canonical"})
         self.assertEqual(entry["canonical_sequence"], payload["canonical_sequence"])
+
+    def test_qdrant_search_sends_metadata_filter(self) -> None:
+        bodies = []
+
+        def opener(request, timeout):
+            bodies.append(json.loads(request.data.decode()))
+            return _FakeHTTPResponse(b'{"result": []}')
+
+        backend = QdrantProjectionBackend(
+            "http://qdrant.local",
+            serving_collection="mempalace-atrium--generation-filtered",
+            opener=opener,
+            vectorizer=lambda _content: [1.0, 0.0],
+        )
+        backend.search("q", filters={"room": "decisions", "wing": "w"})
+        backend.search("q")
+        self.assertEqual(
+            bodies[0]["filter"],
+            {
+                "must": [
+                    {"key": "metadata.wing", "match": {"value": "w"}},
+                    {"key": "metadata.room", "match": {"value": "decisions"}},
+                ]
+            },
+        )
+        self.assertNotIn("filter", bodies[1])
+
+    def test_new_qdrant_collection_indexes_filter_keys(self) -> None:
+        calls = []
+
+        def opener(request, timeout):
+            calls.append((request.get_method(), request.full_url, request.data))
+            if request.get_method() == "GET":
+                raise HTTPError(request.full_url, 404, "missing", {}, None)
+            return _FakeHTTPResponse(b'{"result": true}')
+
+        backend = QdrantProjectionBackend(
+            "http://qdrant.local",
+            serving_collection="mempalace-atrium--generation-new",
+            opener=opener,
+            vectorizer=lambda _content: [1.0, 0.0],
+        )
+        backend._ensure_collection("c", vector_size=2, deadline_seconds=1.0)
+        indexed = [
+            json.loads(data)["field_name"]
+            for method, url, data in calls
+            if method == "PUT" and "/index" in url
+        ]
+        self.assertEqual(indexed, ["metadata.wing", "metadata.room", "metadata.source_file"])
+
+    def test_postgres_search_canonical_binds_filter_parameters(self) -> None:
+        connection = _RecordingConnection()
+        store = PostgresStore(connection_factory=lambda: connection)
+        original = _RecordingConnection.cursor
+
+        def cursor(self_):
+            cur = original(self_)
+            cur.fetchall = lambda: []
+            return cur
+
+        with patch.object(_RecordingConnection, "cursor", cursor):
+            store.search_canonical("q", limit=5, filters={"room": "decisions"})
+            store.search_canonical("", limit=5, filters={"room": "decisions", "wing": "w"})
+        sql, args = connection.calls[0]
+        self.assertIn("AND metadata_json->>%s = %s", sql)
+        self.assertEqual(args, ("q", "q", "room", "decisions", 5))
+        self.assertNotIn("decisions", sql)
+        sql, args = connection.calls[1]
+        self.assertEqual(sql.count("metadata_json->>%s = %s"), 2)
+        self.assertEqual(args, ("wing", "w", "room", "decisions", 5))
 
     def test_save_generation_persists_snapshot_binding_fields(self) -> None:
         connection = _RecordingConnection()
@@ -1309,7 +1381,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return 42
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return {
                     "generation_id": "generation-123",
                     "source_sequence": 42,
@@ -1374,7 +1446,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return 42
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return {
                     "generation_id": "generation-123",
                     "source_sequence": 42,
@@ -1421,7 +1493,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return 42
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return {
                     "generation_id": "generation-older",
                     "source_sequence": 41,
@@ -1456,7 +1528,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return 42
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return {
                     "generation_id": "generation-older",
                     "source_sequence": 41,
@@ -1496,7 +1568,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return 42
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return {
                     "generation_id": "generation-123",
                     "source_sequence": 42,
@@ -1545,7 +1617,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return next(self.heads)
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return {
                     "generation_id": "generation-123",
                     "source_sequence": 42,
@@ -1580,7 +1652,7 @@ class StackSliceTests(unittest.TestCase):
             def head_seq(self):
                 return 42
 
-            def serving_generation_metadata(self):
+            def serving_generation_metadata(self, alias=None):
                 return None
 
         def failing_dump(_command, _destination):

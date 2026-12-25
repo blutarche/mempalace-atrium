@@ -11,6 +11,8 @@ from mempalace_atrium.compatibility import (
     COMPATIBILITY_TOOL_NAMES,
     MEMORY_TOOL_NAMES,
 )
+from mempalace_atrium.errors import QueueFull
+from mempalace_atrium.models import SearchHit, SearchResult
 from mempalace_atrium.projection import ProjectionManager
 from mempalace_atrium.store import InMemoryPostgres
 
@@ -24,6 +26,64 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(names, set(MEMORY_TOOL_NAMES) | set(COMPATIBILITY_TOOL_NAMES))
         self.assertEqual(len(COMPATIBILITY_TOOL_NAMES), 45)
         self.assertTrue(all(name.startswith("mempalace_") for name in COMPATIBILITY_TOOL_NAMES))
+
+    def test_search_filters_apply_before_ranking(self) -> None:
+        for index in range(30):
+            self.api.call_tool(
+                "mempalace_add_drawer",
+                {
+                    "wing": "w",
+                    "room": "technical",
+                    "content": f"filterterm filterterm filterterm filterterm technical {index}",
+                    "source_file": "t.md",
+                },
+            )
+        decision_ids = set()
+        for index in range(3):
+            added = self.api.call_tool(
+                "mempalace_add_drawer",
+                {"wing": "w", "room": "decisions", "content": f"filterterm decision {index}", "source_file": "d.md"},
+            )
+            decision_ids.add(added["drawer_id"])
+
+        searched = self.api.call_tool(
+            "mempalace_search", {"query": "filterterm", "room": "decisions", "limit": 5}
+        )
+        self.assertEqual({hit["drawer_id"] for hit in searched["results"]}, decision_ids)
+
+        by_source = self.api.call_tool(
+            "mempalace_search", {"query": "filterterm", "source_file": "d.md", "limit": 5}
+        )
+        self.assertEqual(by_source["count"], 3)
+
+    def test_search_nudges_curated_dated_hits_above_close_raw_hits(self) -> None:
+        def hit(memory_id, room, score, **extra):
+            return SearchHit(memory_id, 1, f"2026-11-08 {memory_id}", {"room": room, "wing": "w", **extra}, score, 1, "qdrant")
+
+        hits = [
+            hit("raw", "technical", 0.77),
+            hit("mined", "decisions", 0.74, ingest_mode="convos"),
+            hit("curated", "decisions", 0.75),
+            hit("far-raw", "technical", 0.99),
+        ]
+        hits.append(SearchHit("undated", 1, "undated", {"room": "decisions", "wing": "w"}, 0.76, 1, "qdrant"))
+        result = SearchResult(hits, 1, 1, "g", 0.0, False, False)
+        with patch.object(self.api, "memory_search", return_value=result) as search:
+            found = self.api.call_tool("mempalace_search", {"query": "q", "limit": 4})
+        self.assertEqual(search.call_args.kwargs["limit"], 100)
+        self.assertEqual(
+            [h["drawer_id"] for h in found["results"]], ["far-raw", "curated", "raw", "mined"]
+        )
+
+    def test_backpressure_returns_retryable_queue_full(self) -> None:
+        added = self.api.call_tool("mempalace_add_drawer", {"wing": "w", "room": "r", "content": "c"})
+        with patch.object(self.api, "memory_submit", side_effect=QueueFull("projection outbox age limit reached")):
+            result = self.api.call_tool("mempalace_delete_drawer", {"drawer_id": added["drawer_id"]})
+        self.assertEqual(result["error"]["code"], "QUEUE_FULL")
+
+    def test_memory_search_rejects_unknown_filter_key(self) -> None:
+        with self.assertRaises(ValueError):
+            self.api.memory_search("x", filters={"metadata_json": "y"})
 
     def test_unknown_and_unsafe_operations_return_stable_errors(self) -> None:
         unknown = self.api.call_tool("mempalace_execute_sql", {})

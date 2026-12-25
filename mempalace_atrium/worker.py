@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import multiprocessing
 import queue as queue_module
+import signal
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, ContextManager, cast
@@ -71,6 +72,15 @@ class IndexWorker:
                     collection_name = state.get("collection_name") if isinstance(state, dict) else None
                     if not isinstance(collection_name, str) or not collection_name:
                         raise RuntimeError("Qdrant serving projection state is missing")
+                    # Checked before claiming so a configuration mismatch fails
+                    # the batch without consuming outbox attempts.
+                    verify_embedding = getattr(
+                        self.projection_backend,
+                        "verify_serving_embedding_version",
+                        None,
+                    )
+                    if callable(verify_embedding):
+                        verify_embedding(state)
                     bind_serving_collection(collection_name)
                 return self._run_once(limit=limit, now=now)
         return self._run_once(limit=limit, now=now)
@@ -277,3 +287,109 @@ def run_isolated_with_deadline(
     if result[0] == "error":
         raise RuntimeError(f"isolated worker failed: {result[1]}: {result[2]}")
     return result[1]
+
+
+def _persistent_child_loop(target: Callable[..., Any], conn: Any) -> None:
+    # The parent owns shutdown: SIGTERM must kill this child even though the
+    # forked copy inherited the parent's flag-setting handler, and Ctrl-C must
+    # not interrupt a batch the parent has not yet cancelled.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    while True:
+        try:
+            request = conn.recv()
+        except (EOFError, OSError):
+            return
+        if request is None:
+            return
+        try:
+            reply: tuple[Any, ...] = ("ok", target(**request))
+            conn.send(reply)
+        except BaseException as exc:  # subprocess boundary must report all failures
+            try:
+                conn.send(("error", type(exc).__name__, str(exc)))
+            except (OSError, ValueError):
+                return
+
+
+class PersistentIsolatedRunner:
+    """Run `target(**request)` repeatedly in one long-lived, killable child.
+
+    State the target keeps in module globals survives across `run` calls, so an
+    expensive model load happens once per child. A deadline overrun kills the
+    child exactly like `run_isolated_with_deadline`; the next `run` forks a
+    fresh one. `fork` is safe because the parent never loads native runtimes.
+    """
+
+    def __init__(self, target: Callable[..., Any]) -> None:
+        self._target = target
+        self._process: Any | None = None
+        self._conn: Any | None = None
+
+    def _spawn(self) -> None:
+        context = multiprocessing.get_context("fork")
+        parent_conn, child_conn = context.Pipe(duplex=True)
+        process = context.Process(
+            target=_persistent_child_loop, args=(self._target, child_conn)
+        )
+        process.daemon = True
+        process.start()
+        child_conn.close()
+        self._process = process
+        self._conn = parent_conn
+
+    def _discard(self, *, kill: bool) -> None:
+        process, conn = self._process, self._conn
+        self._process = None
+        self._conn = None
+        if process is not None and kill:
+            process.terminate()
+            # Do not spend a second waiting for a stuck native call to unwind.
+            process.join(0.1)
+            if process.is_alive() and hasattr(process, "kill"):
+                process.kill()
+                process.join(0.1)
+        elif process is not None:
+            process.join(0.2)
+        if conn is not None:
+            conn.close()
+
+    def run(self, request: dict[str, Any], *, timeout_seconds: float) -> Any:
+        if timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be positive")
+        if self._process is None or not self._process.is_alive():
+            self._discard(kill=False)
+            self._spawn()
+        process, conn = self._process, self._conn
+        assert process is not None and conn is not None
+        try:
+            conn.send(request)
+            ready = conn.poll(timeout_seconds)
+        except (BrokenPipeError, OSError) as exc:
+            self._discard(kill=True)
+            raise RuntimeError(f"isolated worker exited with code {process.exitcode}") from exc
+        if not ready:
+            self._discard(kill=True)
+            raise DeadlineExceeded(
+                f"isolated indexing action exceeded {timeout_seconds:.3f}s deadline"
+            )
+        try:
+            result = conn.recv()
+        except (EOFError, OSError) as exc:
+            self._discard(kill=False)
+            raise RuntimeError(f"isolated worker exited with code {process.exitcode}") from exc
+        if result[0] == "error":
+            raise RuntimeError(f"isolated worker failed: {result[1]}: {result[2]}")
+        return result[1]
+
+    def close(self) -> None:
+        process, conn = self._process, self._conn
+        if process is None:
+            return
+        try:
+            if conn is not None:
+                conn.send(None)
+        except (BrokenPipeError, OSError):
+            pass
+        process.join(0.5)
+        self._discard(kill=process.is_alive())

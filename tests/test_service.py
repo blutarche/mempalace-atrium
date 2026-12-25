@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from mempalace_atrium.api import MemoryAPI
 from mempalace_atrium.models import SubmitRequest
 from mempalace_atrium.projection import ProjectionManager
-from mempalace_atrium.service import build_api, ensure_loopback_host, make_server
+from mempalace_atrium.service import build_api, ensure_loopback_host, main, make_server
 from mempalace_atrium.store import InMemoryPostgres
 from mempalace_atrium.worker import IndexWorker
 
@@ -44,6 +47,62 @@ class _RecordingStore(InMemoryPostgres):
             "checkpoint_source_sequence": 41,
             "applied_through_sequence": 43,
         }
+
+
+class CloudStartupTests(unittest.TestCase):
+    def test_qdrant_startup_does_not_restore_a_local_corpus(self) -> None:
+        store = MagicMock()
+        store.serving_generation_candidate_metadata.side_effect = AssertionError("bulk manifest read")
+        store.current_records.side_effect = AssertionError("bulk corpus read")
+        store.serving_projection_state.return_value = {
+            "collection_name": "verified-collection",
+        }
+        with (
+            patch("mempalace_atrium.service.PostgresStore", return_value=store),
+            patch("mempalace_atrium.service.QdrantProjectionBackend"),
+        ):
+            api = build_api("postgresql://test", qdrant_url="http://qdrant.test", qdrant_api_key="test")
+        self.assertIsNone(api.projection.serving_generation())
+        store.serving_generation_candidate_metadata.assert_not_called()
+        store.current_records.assert_not_called()
+
+    def test_qdrant_failure_after_lightweight_startup_keeps_canonical_search(self) -> None:
+        store = InMemoryPostgres()
+        result = store.submit(SubmitRequest(operation_id="startup-op", content="canonical fallback"))
+        store.apply_migrations = lambda: None
+        store.serving_generation_candidate_metadata = MagicMock(side_effect=AssertionError("bulk manifest read"))
+        store.serving_projection_state = lambda alias: {
+            "alias": alias,
+            "checkpoint_generation_id": "checkpoint",
+            "collection_name": "verified-collection",
+            "checkpoint_source_sequence": result.canonical_sequence,
+            "applied_through_sequence": result.canonical_sequence,
+        }
+        backend = MagicMock()
+        backend.requires_durable_projection_state = True
+        backend.alias = "mempalace-atrium--serving"
+        backend.search.side_effect = RuntimeError("unavailable")
+        with (
+            patch("mempalace_atrium.service.PostgresStore", return_value=store),
+            patch("mempalace_atrium.service.QdrantProjectionBackend", return_value=backend),
+        ):
+            api = build_api("postgresql://test", qdrant_url="http://qdrant.test", qdrant_api_key="test")
+        found = api.memory_search("fallback")
+        self.assertEqual([hit.memory_id for hit in found.hits], [result.memory_id])
+        self.assertEqual(found.indexed_through_seq, result.canonical_sequence)
+        self.assertEqual(found.serving_generation_id, "checkpoint")
+        self.assertEqual(found.error_code, "QDRANT_UNAVAILABLE")
+
+    def test_without_qdrant_startup_still_restores_the_verified_local_projection(self) -> None:
+        store = MagicMock()
+        with (
+            patch("mempalace_atrium.service.PostgresStore", return_value=store),
+            patch("mempalace_atrium.service.ProjectionManager") as projection,
+        ):
+            build_api("postgresql://test")
+        projection.return_value.restore_serving_generation.assert_called_once_with(
+            store, store.serving_generation_candidate_metadata.return_value,
+        )
 
 
 class ServiceTests(unittest.TestCase):
@@ -260,8 +319,73 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(restored.generation_id, serving.generation_id)
         self.assertEqual(restored_projection.serving_generation().source_sequence, submitted.canonical_sequence)
 
-        metadata["manifest"] = {}
+        metadata["manifest_hash"] = "0" * 64
         self.assertIsNone(ProjectionManager().restore_serving_generation(self.store, metadata))
+
+
+class WorkerWakeFileWiringTests(unittest.TestCase):
+    def test_build_api_gives_the_store_a_hook_that_touches_the_wake_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wake_file = Path(tmp) / "wake"
+            with patch("mempalace_atrium.service.PostgresStore") as store_type:
+                build_api("postgresql://test", worker_wake_file=str(wake_file))
+
+            after_commit = store_type.call_args.kwargs["after_commit"]
+            self.assertFalse(wake_file.exists())
+            after_commit()
+            self.assertTrue(wake_file.exists())
+            os.utime(wake_file, ns=(1_000_000_000, 1_000_000_000))
+            after_commit()
+            self.assertGreater(wake_file.stat().st_mtime_ns, 1_000_000_000)
+
+    def test_build_api_without_a_wake_file_installs_no_hook(self) -> None:
+        with patch("mempalace_atrium.service.PostgresStore") as store_type:
+            build_api("postgresql://test")
+
+        self.assertIsNone(store_type.call_args.kwargs.get("after_commit"))
+
+    def test_touching_a_wake_file_in_a_missing_directory_raises_for_the_store_to_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("mempalace_atrium.service.PostgresStore") as store_type:
+                build_api("postgresql://test", worker_wake_file=str(Path(tmp) / "missing" / "wake"))
+            with self.assertRaises(OSError):
+                store_type.call_args.kwargs["after_commit"]()
+
+    def _serve(self, argv: list[str], env: dict[str, str]):
+        base = {
+            "MEMPALACE_ATRIUM_DSN": "postgresql://test",
+            "MEMPALACE_ATRIUM_TOKEN": "unit-token",
+            "MEMPALACE_ATRIUM_TENANT": "unit-tenant",
+            "MEMPALACE_ATRIUM_ENVIRONMENT": "unit",
+            "MEMPALACE_ATRIUM_PRINCIPAL": "unit-principal",
+        }
+        with (
+            patch.dict(os.environ, {**base, **env}),
+            patch("mempalace_atrium.service.build_api") as build,
+            patch("mempalace_atrium.service.make_server"),
+        ):
+            if "MEMPALACE_ATRIUM_WORKER_WAKE_FILE" not in env:
+                os.environ.pop("MEMPALACE_ATRIUM_WORKER_WAKE_FILE", None)
+            self.assertEqual(main(argv), 0)
+        return build
+
+    def test_wake_file_defaults_from_the_environment(self) -> None:
+        build = self._serve([], {"MEMPALACE_ATRIUM_WORKER_WAKE_FILE": "/run/atrium/wake"})
+
+        self.assertEqual(build.call_args.kwargs["worker_wake_file"], "/run/atrium/wake")
+
+    def test_wake_file_argument_overrides_the_environment(self) -> None:
+        build = self._serve(
+            ["--worker-wake-file", "/run/atrium/arg-wake"],
+            {"MEMPALACE_ATRIUM_WORKER_WAKE_FILE": "/run/atrium/env-wake"},
+        )
+
+        self.assertEqual(build.call_args.kwargs["worker_wake_file"], "/run/atrium/arg-wake")
+
+    def test_wake_file_is_off_by_default(self) -> None:
+        build = self._serve([], {})
+
+        self.assertIsNone(build.call_args.kwargs["worker_wake_file"])
 
 
 if __name__ == "__main__":

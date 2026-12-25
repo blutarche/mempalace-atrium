@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import json
 import hashlib
+import json
+import logging
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .errors import (
     ExpectedRevisionConflict,
@@ -15,7 +16,8 @@ from .errors import (
     OperationConflict,
     QueueFull,
 )
-from .hashing import canonical_json, content_hash, payload_hash
+from .filters import filed_at_matches
+from .hashing import canonical_json, content_hash
 from .models import (
     MemoryRecord,
     OperationStatus,
@@ -27,6 +29,8 @@ from .models import (
     SubmitResult,
 )
 
+
+logger = logging.getLogger(__name__)
 
 MIGRATION_DIR = Path(__file__).with_name("migrations")
 
@@ -46,12 +50,64 @@ def _timestamp(value: Any) -> float:
     return float(value)
 
 
+def proven_accepted_import_sql(alias: str) -> str:
+    """SQL predicate: `alias` is an accepted disposition whose import committed.
+
+    Proof is the revision written by the row's deterministic import operation
+    (`migration.import_operation_id`) for the same memory. A revision of that
+    memory written by any other operation is not proof.
+    """
+    return f"""(
+        {alias}.disposition = 'accept'
+        AND EXISTS (
+            SELECT 1 FROM memory_revisions AS import_revision
+            WHERE import_revision.memory_id = {alias}.memory_id
+              AND import_revision.operation_id = 'chroma-import-' || left(encode(sha256(convert_to(
+                  {alias}.export_sha256 || '|' || {alias}.source_row_id || '|' || {alias}.memory_id,
+                  'UTF8')), 'hex'), 40)
+        )
+    )"""
+
+
+# Accepted rows whose import is already proven keep only '{}': the sealed
+# export remains the source for parity, and re-imports must not restore the copy.
+_RECORD_MIGRATION_DISPOSITION_SQL = """
+    INSERT INTO migration_dispositions (
+        export_sha256, report_sha256, policy_version,
+        source_row_id, memory_id, disposition,
+        reasons_json, evidence_json, record_json
+    )
+    SELECT entry.export_sha256, entry.report_sha256, entry.policy_version,
+           entry.source_row_id, entry.memory_id, entry.disposition,
+           entry.reasons_json, entry.evidence_json,
+           CASE WHEN """ + proven_accepted_import_sql("entry") + """
+                THEN '{}'::jsonb ELSE entry.record_json END
+    FROM (VALUES (%s::text, %s::text, %s::integer, %s::text, %s::text, %s::text,
+                  %s::jsonb, %s::jsonb, %s::jsonb))
+        AS entry(export_sha256, report_sha256, policy_version,
+                 source_row_id, memory_id, disposition,
+                 reasons_json, evidence_json, record_json)
+    ON CONFLICT (export_sha256, source_row_id) DO UPDATE SET
+        report_sha256 = EXCLUDED.report_sha256,
+        policy_version = EXCLUDED.policy_version,
+        memory_id = EXCLUDED.memory_id,
+        disposition = EXCLUDED.disposition,
+        reasons_json = EXCLUDED.reasons_json,
+        evidence_json = EXCLUDED.evidence_json,
+        record_json = EXCLUDED.record_json,
+        recorded_at = now()
+"""
+
+
 class PostgresStore:
     """Canonical PostgreSQL implementation.
 
     `connection_factory` is injectable for integration tests.  The default
     path imports psycopg lazily, so installing this package does not imply a
     running cluster.  No SQLite implementation exists in this package.
+
+    `after_commit` runs once after each newly committed canonical write, never
+    for a replay or a rejected submit. A failing callback is logged and ignored.
     """
 
     def __init__(
@@ -61,8 +117,10 @@ class PostgresStore:
         connection_factory: Callable[[], Any] | None = None,
         queue_limits: QueueLimits | None = None,
         quarantine_policy: QuarantinePolicy | None = None,
+        after_commit: Callable[[], None] | None = None,
     ) -> None:
         self.dsn = dsn
+        self.after_commit = after_commit
         self.connection_factory = connection_factory
         self.queue_limits = queue_limits or QueueLimits()
         self.quarantine_policy = quarantine_policy or QuarantinePolicy()
@@ -91,6 +149,8 @@ class PostgresStore:
             with conn.cursor() as cur:
                 cur.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", (alias,))
                 acquired = bool(cur.fetchone()[0])
+            # Session locks survive commit; network indexing must not hold an idle transaction.
+            conn.commit()
             yield acquired
         finally:
             if acquired:
@@ -151,9 +211,10 @@ class PostgresStore:
         if request.tombstone and request.content:
             raise ValueError("tombstones cannot carry content")
         payload = request.payload()
-        request_hash = payload_hash(payload)
         payload_json = canonical_json(payload)
-        payload_bytes = len(payload_json.encode("utf-8"))
+        encoded_payload = payload_json.encode("utf-8")
+        request_hash = hashlib.sha256(encoded_payload).hexdigest()
+        payload_bytes = len(encoded_payload)
         dedupe_key = None
         if request.source_event_id is not None:
             dedupe_key = "\0".join(
@@ -203,6 +264,12 @@ class PostgresStore:
                                 raise QueueFull("projection outbox age limit reached")
 
                         target_memory_id = request.memory_id or f"memory-{request.operation_id}"
+                        # FOR UPDATE cannot lock a head that does not exist yet;
+                        # this also serializes first writes of the same memory.
+                        cur.execute(
+                            "SELECT pg_advisory_xact_lock(hashtextextended('memory:' || %s::text, 0))",
+                            (target_memory_id,),
+                        )
                         cur.execute(
                             "SELECT revision FROM memory_current WHERE memory_id = %s FOR UPDATE",
                             (target_memory_id,),
@@ -243,7 +310,7 @@ class PostgresStore:
                                 request.expected_revision,
                                 dedupe_key,
                                 json.dumps({"_hash": request_hash}),
-                                payload_json,
+                                "{}",
                                 payload_bytes,
                                 sequence,
                             ),
@@ -301,42 +368,16 @@ class PostgresStore:
                                 """,
                                 record_values,
                             )
+                            # The memory_current trigger copies sequence, tombstone,
+                            # content hash, and search vector from the revision.
                             cur.execute(
                                 """
-                                INSERT INTO memory_current (
-                                    memory_id, revision, parent_revision, operation_id,
-                                    content, metadata_json, content_hash, tombstone,
-                                    canonical_sequence, created_at, extractor_version,
-                                    embedding_model_version, preprocessing_version
-                                ) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, now(), %s, %s, %s)
+                                INSERT INTO memory_current (memory_id, revision)
+                                VALUES (%s, %s)
                                 ON CONFLICT (memory_id) DO UPDATE SET
-                                    revision = EXCLUDED.revision,
-                                    parent_revision = EXCLUDED.parent_revision,
-                                    operation_id = EXCLUDED.operation_id,
-                                    content = EXCLUDED.content,
-                                    metadata_json = EXCLUDED.metadata_json,
-                                    content_hash = EXCLUDED.content_hash,
-                                    tombstone = EXCLUDED.tombstone,
-                                    canonical_sequence = EXCLUDED.canonical_sequence,
-                                    created_at = EXCLUDED.created_at,
-                                    extractor_version = EXCLUDED.extractor_version,
-                                    embedding_model_version = EXCLUDED.embedding_model_version,
-                                    preprocessing_version = EXCLUDED.preprocessing_version
+                                    revision = EXCLUDED.revision
                                 """,
-                                (
-                                    target_memory_id,
-                                    revision,
-                                    parent_revision,
-                                    request.operation_id,
-                                    request.content,
-                                    json.dumps(dict(request.metadata)),
-                                    content_hash(request.content),
-                                    request.tombstone,
-                                    sequence,
-                                    request.extractor_version,
-                                    request.embedding_model_version,
-                                    request.preprocessing_version,
-                                ),
+                                (target_memory_id, revision),
                             )
                             cur.execute(
                                 "INSERT INTO projection_outbox(operation_id, state, payload_bytes) VALUES (%s, 'pending', %s)",
@@ -356,6 +397,8 @@ class PostgresStore:
         finally:
             conn.close()
         assert result is not None
+        if not result.replayed:
+            self._notify_committed()
         if simulate_ambiguous_response:
             from .errors import AmbiguousResponse
 
@@ -363,6 +406,14 @@ class PostgresStore:
                 "canonical commit completed but response delivery was interrupted"
             )
         return result
+
+    def _notify_committed(self) -> None:
+        if self.after_commit is None:
+            return
+        try:
+            self.after_commit()
+        except Exception:
+            logger.warning("after-commit callback failed", exc_info=True)
 
     @staticmethod
     def _revision_for_operation(cur: Any, operation_id: str) -> int:
@@ -423,7 +474,7 @@ class PostgresStore:
             with conn:
                 with conn.cursor() as cur:
                     if revision is None:
-                        query = "SELECT memory_id, revision, parent_revision, content, metadata_json, content_hash, tombstone, operation_id, canonical_sequence, EXTRACT(EPOCH FROM created_at), extractor_version, embedding_model_version, preprocessing_version FROM memory_current WHERE memory_id = %s"
+                        query = "SELECT memory_id, revision, parent_revision, content, metadata_json, content_hash, tombstone, operation_id, canonical_sequence, EXTRACT(EPOCH FROM created_at), extractor_version, embedding_model_version, preprocessing_version FROM memory_current_full WHERE memory_id = %s"
                         args = (memory_id,)
                     else:
                         query = "SELECT memory_id, revision, parent_revision, content, metadata_json, content_hash, tombstone, operation_id, canonical_sequence, EXTRACT(EPOCH FROM created_at), extractor_version, embedding_model_version, preprocessing_version FROM memory_revisions WHERE memory_id = %s AND revision = %s"
@@ -436,6 +487,45 @@ class PostgresStore:
         finally:
             conn.close()
 
+    def get_memories(self, memory_ids: list[str]) -> dict[str, MemoryRecord]:
+        if not memory_ids:
+            return {}
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT memory_id, revision, parent_revision, content, metadata_json,
+                               content_hash, tombstone, operation_id, canonical_sequence,
+                               EXTRACT(EPOCH FROM created_at), extractor_version,
+                               embedding_model_version, preprocessing_version
+                        FROM memory_current_full WHERE memory_id = ANY(%s)
+                        """,
+                        (list(dict.fromkeys(memory_ids)),),
+                    )
+                    return {row[0]: _memory_record(row) for row in cur.fetchall()}
+        finally:
+            conn.close()
+
+    def current_versions(self, memory_ids: list[str]) -> dict[str, tuple[int, int, bool, str]]:
+        if not memory_ids:
+            return {}
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT memory_id, revision, canonical_sequence, tombstone, content_hash
+                        FROM memory_current_full WHERE memory_id = ANY(%s)
+                        """,
+                        (list(dict.fromkeys(memory_ids)),),
+                    )
+                    return {row[0]: (row[1], row[2], row[3], row[4]) for row in cur.fetchall()}
+        finally:
+            conn.close()
+
     def current_records(self, watermark: int | None = None) -> list[MemoryRecord]:
         conn = self._connect()
         try:
@@ -443,7 +533,7 @@ class PostgresStore:
                 with conn.cursor() as cur:
                     if watermark is None:
                         cur.execute(
-                            "SELECT memory_id, revision, parent_revision, content, metadata_json, content_hash, tombstone, operation_id, canonical_sequence, EXTRACT(EPOCH FROM created_at), extractor_version, embedding_model_version, preprocessing_version FROM memory_current ORDER BY canonical_sequence, memory_id"
+                            "SELECT memory_id, revision, parent_revision, content, metadata_json, content_hash, tombstone, operation_id, canonical_sequence, EXTRACT(EPOCH FROM created_at), extractor_version, embedding_model_version, preprocessing_version FROM memory_current_full ORDER BY canonical_sequence, memory_id"
                         )
                     else:
                         cur.execute(
@@ -473,6 +563,172 @@ class PostgresStore:
                             (watermark,),
                         )
                     return [_memory_record(row) for row in cur.fetchall()]
+        finally:
+            conn.close()
+
+    def compatibility_summary(self) -> tuple[int, dict[str, int], dict[str, dict[str, int]]]:
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT metadata_json->'wing', metadata_json->'room',
+                               COUNT(*)
+                        FROM memory_current_full
+                        WHERE NOT tombstone
+                        GROUP BY 1, 2
+                        ORDER BY 1, 2
+                        """
+                    )
+                    rows = cur.fetchall()
+            wings: dict[str, int] = {}
+            taxonomy: dict[str, dict[str, int]] = {}
+            total = 0
+            for wing, room, count in rows:
+                wing, room, count = str(wing or "unknown"), str(room or "unknown"), int(count)
+                total += count
+                wings[wing] = wings.get(wing, 0) + count
+                rooms = taxonomy.setdefault(wing, {})
+                rooms[room] = rooms.get(room, 0) + count
+            return total, dict(sorted(wings.items())), {
+                wing: dict(sorted(rooms.items())) for wing, rooms in sorted(taxonomy.items())
+            }
+        finally:
+            conn.close()
+
+    def compatibility_rooms(self, wing: str | None = None) -> dict[str, int]:
+        where = "NOT tombstone"
+        args: tuple[Any, ...] = ()
+        if wing:
+            where += " AND metadata_json->'wing' = to_jsonb(%s::text)"
+            args = (wing,)
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        SELECT metadata_json->'room', COUNT(*)
+                        FROM memory_current_full
+                        WHERE {where}
+                        GROUP BY 1 ORDER BY 1
+                        """,
+                        args,
+                    )
+                    rooms: dict[str, int] = {}
+                    for room, count in cur.fetchall():
+                        room = str(room or "unknown")
+                        rooms[room] = rooms.get(room, 0) + int(count)
+                    return dict(sorted(rooms.items()))
+        finally:
+            conn.close()
+
+    def compatibility_list_records(
+        self,
+        *,
+        wing: str | None = None,
+        room: str | None = None,
+        source_file: str | None = None,
+        since: datetime | None = None,
+        before: datetime | None = None,
+        content_digest: str | None = None,
+        agent: str | None = None,
+        diary_order: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[MemoryRecord], int]:
+        conditions = ["NOT tombstone"]
+        args: list[Any] = []
+        for key, value in (("wing", wing), ("room", room), ("source_file", source_file)):
+            if value:
+                conditions.append(f"metadata_json->'{key}' = to_jsonb(%s::text)")
+                args.append(value)
+        if content_digest is not None:
+            conditions.append("content_hash = %s")
+            args.append(content_digest)
+        where = " AND ".join(conditions)
+        columns = "memory_id, revision, parent_revision, content, metadata_json, content_hash, tombstone, operation_id, canonical_sequence, EXTRACT(EPOCH FROM created_at), extractor_version, embedding_model_version, preprocessing_version"
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                    if since is not None or before is not None or agent is not None or diary_order:
+                        # Python ISO parsing and Unicode casing are public behavior.
+                        # Select small fields first and fetch content only for the page.
+                        cur.execute(f"""
+                            SELECT memory_id,
+                                   COALESCE(metadata_json->'filed_at', '\"\"'::jsonb),
+                                   COALESCE(metadata_json->'agent', '\"\"'::jsonb),
+                                   canonical_sequence
+                            FROM memory_current_full WHERE {where}
+                            ORDER BY canonical_sequence, memory_id
+                        """, tuple(args))
+                        matches = [row for row in cur.fetchall()
+                                   if filed_at_matches(row[1], since, before)
+                                   and (agent is None or str(row[2]).lower() == agent)]
+                        order = (lambda row: (row[1], row[3])) if diary_order else (lambda row: (row[3], row[0]))
+                        matches.sort(key=order, reverse=True)
+                        total = len(matches)
+                        page = matches[offset:offset + limit] if limit is not None else matches
+                        ids = [row[0] for row in page]
+                        if not ids:
+                            return [], total
+                        cur.execute(f"""
+                            SELECT {columns} FROM memory_current_full
+                            WHERE memory_id = ANY(%s)
+                            ORDER BY array_position(%s::text[], memory_id)
+                        """, (ids, ids))
+                        return [_memory_record(row) for row in cur.fetchall()], total
+                    cur.execute(f"SELECT COUNT(*) FROM memory_current_full WHERE {where}", tuple(args))
+                    total = int(cur.fetchone()[0])
+                    query = f"SELECT {columns} FROM memory_current_full WHERE {where} ORDER BY canonical_sequence DESC, memory_id DESC"
+                    query_args = list(args)
+                    if limit is not None:
+                        query += " LIMIT %s OFFSET %s"
+                        query_args.extend((limit, offset))
+                    cur.execute(query, tuple(query_args))
+                    records = [_memory_record(row) for row in cur.fetchall()]
+                    return records, total
+        finally:
+            conn.close()
+
+    def compatibility_graph_counts(self) -> list[tuple[Any, Any, Any, int]]:
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        SELECT metadata_json->'wing', metadata_json->'room',
+                               metadata_json->'hall', COUNT(*)
+                        FROM memory_current_full WHERE NOT tombstone
+                        GROUP BY 1, 2, 3
+                    """)
+                    return [(wing, room, hall, int(count)) for wing, room, hall, count in cur.fetchall()]
+        finally:
+            conn.close()
+
+    def compatibility_find_content_hash(self, digest: str) -> MemoryRecord | None:
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT memory_id, revision, parent_revision, content, metadata_json,
+                               content_hash, tombstone, operation_id, canonical_sequence,
+                               EXTRACT(EPOCH FROM created_at), extractor_version,
+                               embedding_model_version, preprocessing_version
+                        FROM memory_current_full
+                        WHERE NOT tombstone AND content_hash = %s
+                        ORDER BY canonical_sequence, memory_id
+                        LIMIT 1
+                        """,
+                        (digest,),
+                    )
+                    row = cur.fetchone()
+                    return None if row is None else _memory_record(row)
         finally:
             conn.close()
 
@@ -515,22 +771,7 @@ class PostgresStore:
                 with conn.cursor() as cur:
                     for entry in entries:
                         cur.execute(
-                            """
-                            INSERT INTO migration_dispositions (
-                                export_sha256, report_sha256, policy_version,
-                                source_row_id, memory_id, disposition,
-                                reasons_json, evidence_json, record_json
-                            ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb)
-                            ON CONFLICT (export_sha256, source_row_id) DO UPDATE SET
-                                report_sha256 = EXCLUDED.report_sha256,
-                                policy_version = EXCLUDED.policy_version,
-                                memory_id = EXCLUDED.memory_id,
-                                disposition = EXCLUDED.disposition,
-                                reasons_json = EXCLUDED.reasons_json,
-                                evidence_json = EXCLUDED.evidence_json,
-                                record_json = EXCLUDED.record_json,
-                                recorded_at = now()
-                            """,
+                            _RECORD_MIGRATION_DISPOSITION_SQL,
                             (
                                 entry["export_sha256"],
                                 entry["report_sha256"],
@@ -592,8 +833,20 @@ class PostgresStore:
         finally:
             conn.close()
 
-    def search_canonical(self, query: str, *, limit: int = 10, scan_budget: int = 100) -> list:
-        from .models import SearchHit
+    def search_canonical(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        scan_budget: int = 100,
+        filters: Mapping[str, str] | None = None,
+    ) -> list:
+        from .models import SearchHit, normalize_search_filters
+
+        active_filters = normalize_search_filters(filters)
+        # Keys come from the fixed allowlist, but both are bound parameters anyway.
+        filter_sql = " AND metadata_json->>%s = %s" * len(active_filters)
+        filter_params = tuple(item for pair in active_filters.items() for item in pair)
 
         bounded_limit = min(max(limit, 0), max(scan_budget, 0))
         conn = self._connect()
@@ -602,13 +855,13 @@ class PostgresStore:
                 with conn.cursor() as cur:
                     if not query.strip():
                         cur.execute(
-                            "SELECT memory_id, revision, content, metadata_json, canonical_sequence FROM memory_current WHERE NOT tombstone ORDER BY canonical_sequence DESC LIMIT %s",
-                            (bounded_limit,),
+                            "SELECT memory_id, revision, content, metadata_json, canonical_sequence FROM memory_current_full WHERE NOT tombstone" + filter_sql + " ORDER BY canonical_sequence DESC LIMIT %s",
+                            (*filter_params, bounded_limit),
                         )
                     else:
                         cur.execute(
-                            "SELECT memory_id, revision, content, metadata_json, canonical_sequence, ts_rank_cd(search_vector, plainto_tsquery('simple', %s)) AS score FROM memory_current WHERE NOT tombstone AND search_vector @@ plainto_tsquery('simple', %s) ORDER BY score DESC, canonical_sequence DESC LIMIT %s",
-                            (query, query, bounded_limit),
+                            "SELECT memory_id, revision, content, metadata_json, canonical_sequence, ts_rank_cd(search_vector, plainto_tsquery('simple', %s)) AS score FROM memory_current_full WHERE NOT tombstone AND search_vector @@ plainto_tsquery('simple', %s)" + filter_sql + " ORDER BY score DESC, canonical_sequence DESC LIMIT %s",
+                            (query, query, *filter_params, bounded_limit),
                         )
                     rows = cur.fetchall()
         finally:
@@ -650,7 +903,7 @@ class PostgresStore:
                         SELECT COUNT(*),
                                COUNT(*) FILTER (WHERE NOT tombstone),
                                COUNT(*) FILTER (WHERE tombstone)
-                        FROM memory_current
+                        FROM memory_current_full
                         """
                     )
                     current_total, current_active, current_tombstones = cur.fetchone()
@@ -698,7 +951,7 @@ class PostgresStore:
                         (list(states),),
                     )
                     count, bytes_used, oldest = cur.fetchone()
-                    age = None if oldest is None else max(0.0, time.time() - oldest)
+                    age = None if oldest is None else max(0.0, time.time() - _timestamp(oldest))
                     return QueueStatus(int(count), int(bytes_used), age)
         finally:
             conn.close()
@@ -930,6 +1183,46 @@ class PostgresStore:
                     return len(operation_ids)
         finally:
             conn.close()
+
+    def requeue_outbox_after(self, after_sequence: int) -> dict[str, int]:
+        """Return processed outbox rows after a sequence to pending for replay.
+
+        Quarantined rows are only counted. Attempt counts are kept.
+        """
+        if after_sequence < 0:
+            raise ValueError("after_sequence cannot be negative")
+        conn = self._connect()
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE projection_outbox AS p
+                        SET state = 'pending', lease_owner = NULL,
+                            lease_until = NULL, available_at = now()
+                        FROM operations AS o
+                        WHERE p.operation_id = o.operation_id
+                          AND p.state = 'processed'
+                          AND o.canonical_sequence > %s
+                        RETURNING p.operation_id
+                        """,
+                        (after_sequence,),
+                    )
+                    requeued = len(cur.fetchall())
+                    cur.execute(
+                        """
+                        SELECT count(*)
+                        FROM projection_outbox AS p
+                        JOIN operations AS o ON o.operation_id = p.operation_id
+                        WHERE p.state = 'quarantined' AND o.canonical_sequence > %s
+                        """,
+                        (after_sequence,),
+                    )
+                    quarantined = int(cur.fetchone()[0])
+            return {"requeued": requeued, "quarantined_untouched": quarantined}
+        finally:
+            conn.close()
+
     def fail_outbox(
         self,
         item: OutboxItem,
@@ -1011,7 +1304,7 @@ class PostgresStore:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT source_sequence, manifest_json,
+                        SELECT source_sequence,
                                embedding_model_version, preprocessing_version,
                                collection_name, manifest_hash
                         FROM index_generations
@@ -1024,11 +1317,10 @@ class PostgresStore:
                     if existing is not None:
                         if (
                             int(existing[0]) != candidate.source_sequence
-                            or canonical_json(_json_value(existing[1])) != canonical_json(candidate.manifest)
-                            or existing[2] != candidate.embedding_model_version
-                            or existing[3] != candidate.preprocessing_version
-                            or existing[4] != candidate.collection_name
-                            or existing[5] != manifest_hash
+                            or existing[1] != candidate.embedding_model_version
+                            or existing[2] != candidate.preprocessing_version
+                            or existing[3] != candidate.collection_name
+                            or existing[4] != manifest_hash
                         ):
                             raise ValueError("checkpoint generation is immutable")
                         if snapshot_metadata is not None:
@@ -1054,16 +1346,15 @@ class PostgresStore:
                     cur.execute(
                         """
                         INSERT INTO index_generations(
-                            generation_id, source_sequence, manifest_json,
+                            generation_id, source_sequence,
                             embedding_model_version, preprocessing_version,
                             collection_name, manifest_hash, snapshot_name,
                             snapshot_checksum, snapshot_size, validation_status
-                        ) VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, 'candidate')
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'candidate')
                         """,
                         (
                             candidate.generation_id,
                             candidate.source_sequence,
-                            json.dumps(candidate.manifest),
                             candidate.embedding_model_version,
                             candidate.preprocessing_version,
                             candidate.collection_name,
@@ -1137,8 +1428,12 @@ class PostgresStore:
                         UPDATE index_generations
                         SET validation_status = 'superseded'
                         WHERE validation_status = 'serving' AND generation_id <> %s
+                          AND generation_id = (
+                              SELECT checkpoint_generation_id
+                              FROM qdrant_projection_state WHERE alias = %s
+                          )
                         """,
-                        (candidate.generation_id,),
+                        (candidate.generation_id, alias),
                     )
                     cur.execute(
                         """
@@ -1173,22 +1468,31 @@ class PostgresStore:
         finally:
             conn.close()
 
-    def serving_generation_metadata(self) -> dict[str, Any] | None:
-        """Return the durable metadata for the generation PostgreSQL serves."""
+    def serving_generation_metadata(self, alias: str | None = None) -> dict[str, Any] | None:
+        """Return the durable metadata for the generation PostgreSQL serves.
+
+        With an alias, return that alias's checkpoint generation; without one,
+        the most recently promoted serving generation.
+        """
         conn = self._connect()
         try:
             with conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT generation_id, source_sequence, collection_name,
-                               manifest_hash, snapshot_name, snapshot_checksum,
-                               snapshot_size
-                        FROM index_generations
-                        WHERE validation_status = 'serving'
-                        ORDER BY promoted_at DESC NULLS LAST, generation_id DESC
+                        SELECT g.generation_id, g.source_sequence, g.collection_name,
+                               g.manifest_hash, g.snapshot_name, g.snapshot_checksum,
+                               g.snapshot_size
+                        FROM index_generations g
+                        WHERE g.validation_status = 'serving'
+                          AND (%(alias)s::text IS NULL OR g.generation_id = (
+                              SELECT s.checkpoint_generation_id
+                              FROM qdrant_projection_state s WHERE s.alias = %(alias)s
+                          ))
+                        ORDER BY g.promoted_at DESC NULLS LAST, g.generation_id DESC
                         LIMIT 1
-                        """
+                        """,
+                        {"alias": alias},
                     )
                     row = cur.fetchone()
                     if row is None:
@@ -1215,7 +1519,7 @@ class PostgresStore:
                         """
                         SELECT s.alias, s.checkpoint_generation_id,
                                s.collection_name, s.applied_through_sequence,
-                               g.source_sequence
+                               g.source_sequence, g.embedding_model_version
                         FROM qdrant_projection_state AS s
                         JOIN index_generations AS g
                           ON g.generation_id = s.checkpoint_generation_id
@@ -1232,19 +1536,20 @@ class PostgresStore:
                         "collection_name": row[2],
                         "applied_through_sequence": int(row[3]),
                         "checkpoint_source_sequence": int(row[4]),
+                        "embedding_model_version": row[5],
                     }
         finally:
             conn.close()
 
     def serving_generation_candidate_metadata(self) -> dict[str, Any] | None:
-        """Return persisted manifest data needed to restore a serving projection."""
+        """Return the persisted manifest hash needed to restore a serving projection."""
         conn = self._connect()
         try:
             with conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT generation_id, source_sequence, manifest_json,
+                        SELECT generation_id, source_sequence,
                                manifest_hash, collection_name
                         FROM index_generations
                         WHERE validation_status = 'serving'
@@ -1258,9 +1563,8 @@ class PostgresStore:
                     return {
                         "generation_id": row[0],
                         "source_sequence": int(row[1]),
-                        "manifest": _json_value(row[2]),
-                        "manifest_hash": row[3],
-                        "collection_name": row[4],
+                        "manifest_hash": row[2],
+                        "collection_name": row[3],
                     }
         finally:
             conn.close()

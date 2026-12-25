@@ -4,6 +4,23 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 
+SEARCH_FILTER_KEYS = ("wing", "room", "source_file")
+
+
+def normalize_search_filters(filters: Mapping[str, str] | None) -> dict[str, str]:
+    """Validate equality filters; keys come from a fixed allowlist."""
+    if not filters:
+        return {}
+    unknown = set(filters) - set(SEARCH_FILTER_KEYS)
+    if unknown:
+        raise ValueError(f"unsupported search filter: {sorted(unknown)[0]}")
+    return {key: filters[key] for key in SEARCH_FILTER_KEYS if filters.get(key)}
+
+
+def metadata_matches(metadata: Mapping[str, Any], filters: Mapping[str, str]) -> bool:
+    return all(metadata.get(key) == value for key, value in filters.items())
+
+
 @dataclass(frozen=True)
 class SubmitRequest:
     operation_id: str

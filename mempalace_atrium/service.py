@@ -5,13 +5,14 @@ import hmac
 import json
 import os
 import socket
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Mapping
 
 from .api import MemoryAPI
 from .compatibility import all_tool_specs
-from .embedding import load_chroma_minilm
+from .embedding import EMBEDDING_SPECS, embedding_spec, load_embedding
 from .errors import ProjectionValidationError
 from .postgres import PostgresStore
 from .projection import ProjectionManager
@@ -19,11 +20,25 @@ from .qdrant import (
     DEFAULT_ATRIUM_QDRANT_ALIAS,
     DEFAULT_ATRIUM_QDRANT_COLLECTION_PREFIX,
     QdrantProjectionBackend,
+    verify_embedding_fingerprint,
 )
 from .secret_files import read_owner_secret_file
 
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
+
+
+def touch_wake_file(path: str) -> None:
+    """Advance the worker wake file's mtime, creating the file if needed.
+
+    The worker only compares the mtime for inequality, so the value is set
+    explicitly from the ns clock rather than left to the filesystem's coarser
+    implicit timestamp.
+    """
+    with open(path, "a"):
+        pass
+    now = time.time_ns()
+    os.utime(path, ns=(now, now))
 
 
 class AtriumHTTPServer(ThreadingHTTPServer):
@@ -83,6 +98,9 @@ def make_server(
     )
 
 
+_EMBEDDING_MODEL_CHOICES = ("deterministic", *EMBEDDING_SPECS)
+
+
 def build_api(
     dsn: str,
     *,
@@ -92,22 +110,27 @@ def build_api(
     qdrant_api_key: str | None = None,
     embedding_model: str = "deterministic",
     embedding_device: str = "cpu",
+    embedding_model_dir: str | None = None,
     tenant_id: str = "mempalace-atrium",
     environment: str = "unspecified",
+    worker_wake_file: str | None = None,
 ) -> MemoryAPI:
-    """Build the stateless facade and restore a verified serving watermark."""
-    store = PostgresStore(dsn)
+    """Build the facade using the configured serving backend's watermark."""
+    after_commit = (lambda: touch_wake_file(worker_wake_file)) if worker_wake_file else None
+    store = PostgresStore(dsn, after_commit=after_commit)
     store.apply_migrations()
     projection = ProjectionManager()
-    try:
-        metadata = store.serving_generation_candidate_metadata()
-        projection.restore_serving_generation(store, metadata)
-    except ProjectionValidationError:
-        # A stale or corrupt projection record must not make canonical reads
-        # unavailable. The facade will report degraded retrieval instead.
-        pass
-    if embedding_model not in {"deterministic", "minilm"}:
-        raise ValueError("embedding_model must be deterministic or minilm")
+    if not qdrant_url:
+        try:
+            metadata = store.serving_generation_candidate_metadata()
+            projection.restore_serving_generation(store, metadata)
+        except ProjectionValidationError:
+            # Canonical reads remain available when the local projection is invalid.
+            pass
+    if embedding_model != "deterministic" and embedding_model not in EMBEDDING_SPECS:
+        raise ValueError(f"embedding_model must be one of {_EMBEDDING_MODEL_CHOICES}")
+    if embedding_model_dir and embedding_model == "deterministic":
+        raise ValueError("embedding_model_dir requires a real embedding_model")
     semantic_backend = None
     default_embedding_model_version = None
     default_preprocessing_version = None
@@ -121,8 +144,13 @@ def build_api(
         if not isinstance(serving_collection, str) or not serving_collection:
             raise ValueError("a durable Qdrant serving cursor is required")
         vectorizer = None
-        if embedding_model == "minilm":
-            vectorizer = load_chroma_minilm(device=embedding_device)
+        if embedding_model != "deterministic":
+            verify_embedding_fingerprint(
+                serving_state, embedding_spec(embedding_model).model_version
+            )
+            vectorizer = load_embedding(
+                embedding_model, device=embedding_device, model_dir=embedding_model_dir
+            )
             default_embedding_model_version = vectorizer.spec.model_version
             default_preprocessing_version = vectorizer.spec.preprocessing_version
         semantic_backend = QdrantProjectionBackend(
@@ -279,12 +307,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--embedding-model",
-        choices=("deterministic", "minilm"),
+        choices=_EMBEDDING_MODEL_CHOICES,
         default=os.environ.get("MEMPALACE_ATRIUM_EMBEDDING_MODEL", "deterministic"),
     )
     parser.add_argument(
         "--embedding-device",
         default=os.environ.get("MEMPALACE_ATRIUM_EMBEDDING_DEVICE", "cpu"),
+    )
+    parser.add_argument(
+        "--embedding-model-dir",
+        default=os.environ.get("MEMPALACE_ATRIUM_EMBEDDING_MODEL_DIR") or None,
+    )
+    parser.add_argument(
+        "--worker-wake-file",
+        default=os.environ.get("MEMPALACE_ATRIUM_WORKER_WAKE_FILE"),
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
@@ -320,8 +356,10 @@ def main(argv: list[str] | None = None) -> int:
         qdrant_api_key=qdrant_api_key,
         embedding_model=args.embedding_model,
         embedding_device=args.embedding_device,
+        embedding_model_dir=args.embedding_model_dir,
         tenant_id=args.tenant_id,
         environment=args.environment,
+        worker_wake_file=args.worker_wake_file,
     )
     server = make_server(
         api,
